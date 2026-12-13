@@ -1,0 +1,34 @@
+# Local debug identity -- holds the live PG3INIT MQTT credential. Never commit.
+.iox_env
+.vscode/
+
+# Python / environments
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Runtime state and logs
+persist/
+data/
+logs/
+crash.log
+*.pid
+*.lock
+
+# Secrets and build output
+*.key
+*.cert
+*.pem
+dist/
+# Additional local development exclusions
+.env
+.env.*
+*.log
+*.pyo
+.coverage
+htmlcov/
+
+# Windows system files
+Thumbs.db
+Desktop.ini

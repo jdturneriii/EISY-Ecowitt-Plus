@@ -1,0 +1,20 @@
+{
+  "name": "Ecowitt Plus",
+  "status": "active",
+  "developer": "jdturneriii@outlook.com",
+  "author": "Jim Turner",
+  "purchaseOptions": [],
+  "type": "python3",
+  "path": "/usr/home/eisy-ai/generated_plugins/ecowitt_plus",
+  "executable": "main.py",
+  "runAs": "admin",
+  "install": "install.sh",
+  "desc": "Ecowitt GW1100 gateway with WS90 weather sensor and WH57 lightning detector, read over the local HTTP/JSON API. Early shell: runs against a built-in simulation until real hardware is connected.",
+  "customParams": "{\"gateway_host\": \"\", \"simulation\": \"true\"}",
+  "discover": true,
+  "isyAccess": false,
+  "requireEisyui": false,
+  "shortPoll": 30,
+  "longPoll": 300,
+  "nsid": "284bc220-24d8-4cc5-acc9-651802c8687f"
+}
