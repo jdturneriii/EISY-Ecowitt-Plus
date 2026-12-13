@@ -1,0 +1,7 @@
+-r requirements.txt
+
+# Required for the legacy pyisy pkg_resources dependency
+setuptools==80.9.0
+
+# Unit testing
+pytest==9.2.0
