@@ -249,3 +249,59 @@ def test_configure_false_without_host_stays_simulated_and_warns():
     assert en.CONFIG_NOTICE_KEY in poly.Notices
     assert en.SIM_NOTICE_KEY in poly.Notices
     reset()
+def test_wh57_offline_and_recovery():
+    reset()
+    node = FakeNode(en.EcowittWH57)
+
+    # Simulate a lightning strike with the sensor online.
+    en.inject_sim_strike()
+    readings = en.normalize(en.sim_livedata())
+    en.EcowittWH57.update(node, readings)
+
+    assert node.set['ST'][0] == 1
+
+    # Save the existing lightning measurements.
+    previous = node.set.copy()
+
+    # Simulate the WH57 disappearing from the gateway.
+    en.EcowittWH57.update(node, en.normalize({}))
+
+    assert node.set['ST'][0] == 0
+
+    # Verify that previous lightning readings are preserved.
+    for driver in ('LTNG_COUNT', 'DISTANC', 'DUR'):
+        assert node.set[driver] == previous[driver]
+
+    # Simulate the WH57 returning online.
+    en.EcowittWH57.update(node, readings)
+
+    assert node.set['ST'][0] == 1
+    reset()
+
+def test_ws90_offline_and_recovery():
+    reset()
+    node = FakeNode(en.EcowittWS90)
+
+    # Simulate normal weather sensor readings.
+    readings = en.normalize(en.sim_livedata())
+    en.EcowittWS90.update(node, readings)
+
+    assert node.set['ST'][0] == 1
+
+    # Save the existing weather measurements.
+    previous = node.set.copy()
+
+    # Simulate the WS90 disappearing from the gateway.
+    en.EcowittWS90.update(node, en.normalize({}))
+
+    assert node.set['ST'][0] == 0
+
+    # Verify that previous weather readings are preserved.
+    for driver in ('CLITEMP', 'CLIHUM', 'SPEED', 'WINDDIR'):
+        assert node.set[driver] == previous[driver]
+
+    # Simulate the WS90 returning online.
+    en.EcowittWS90.update(node, readings)
+
+    assert node.set['ST'][0] == 1
+    reset()

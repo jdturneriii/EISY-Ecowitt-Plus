@@ -274,6 +274,10 @@ class EcowittWS90(Node):
     ]
 
     def update(self, readings):
+        if not readings.get('has_ws90'):
+            self.setDriver('ST', 0)
+            return
+
         self.setDriver('ST', 1)
         _set_measure(self, 'CLITEMP', readings.get('temp'), 'temp')
         _set_measure(self, 'CLIHUM', readings.get('hum'), 'hum')
@@ -293,6 +297,10 @@ class EcowittWH57(Node):
     ]
 
     def update(self, readings):
+        if not readings.get('has_wh57'):
+            self.setDriver('ST', 0)
+            return
+
         self.setDriver('ST', 1)
         count = readings.get('strike_count')
         if count is not None:
