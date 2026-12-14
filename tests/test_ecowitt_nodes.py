@@ -12,12 +12,12 @@ import ecowitt_nodes as en  # noqa: E402
 
 class FakeNode:
     def __init__(self, cls=None):
+        self.id = cls.id if cls else None
         self.drivers = cls.drivers if cls else []
         self.set = {}
 
     def setDriver(self, driver, value, report=True, force=False, uom=None, text=None):
         self.set[driver] = (value, uom)
-
 
 class FakeNotices(dict):
     def delete(self, key):
@@ -60,14 +60,34 @@ def test_uom_for():
 def test_hours_since_epoch():
     now = datetime(2026, 12, 13, 12, 0, 0, tzinfo=timezone.utc)
     two_hours_ago = (now - timedelta(hours=2)).timestamp()
+
+    # Verify seconds and milliseconds.
     assert en.hours_since_epoch(two_hours_ago, now) == 2.0
     assert en.hours_since_epoch(two_hours_ago * 1000, now) == 2.0
     assert en.hours_since_epoch((now - timedelta(minutes=123)).timestamp(), now) == 2.05
+
+    # Verify missing and invalid timestamps.
     assert en.hours_since_epoch(None, now) is None
     assert en.hours_since_epoch(0, now) is None
+    assert en.hours_since_epoch(-1, now) is None
     assert en.hours_since_epoch('--', now) is None
-    assert en.hours_since_epoch((now + timedelta(hours=1)).timestamp(), now) == 0.0
 
+    # Verify future timestamps are rejected.
+    assert en.hours_since_epoch((now + timedelta(hours=1)).timestamp(), now) is None
+
+    # Verify a strike occurring now.
+    assert en.hours_since_epoch(now.timestamp(), now) == 0.0
+
+    # Verify truncation at the six-hour boundary.
+    assert en.hours_since_epoch((now - timedelta(hours=6) + timedelta(seconds=18)).timestamp(), now) == 5.99
+    assert en.hours_since_epoch((now - timedelta(hours=6) + timedelta(seconds=1)).timestamp(), now) == 5.99
+    assert en.hours_since_epoch((now - timedelta(hours=6)).timestamp(), now) == 6.0
+    assert en.hours_since_epoch((now - timedelta(hours=6, seconds=35)).timestamp(), now) == 6.0
+    assert en.hours_since_epoch((now - timedelta(hours=6, seconds=36)).timestamp(), now) == 6.01
+
+    # Verify truncation at another boundary.
+    assert en.hours_since_epoch((now - timedelta(seconds=35)).timestamp(), now) == 0.0
+    assert en.hours_since_epoch((now - timedelta(seconds=36)).timestamp(), now) == 0.01
 
 def test_normalize_simulated_payload():
     reset()
@@ -153,12 +173,41 @@ def test_wh57_with_strike():
 
 def test_mark_offline():
     reset()
-    node = FakeNode(en.EcowittWS90)
-    en._S['nodes'] = {'ws90': node}
-    en.mark_offline()
-    assert node.set['ST'][0] == 0
-    reset()
 
+    gateway = FakeNode(en.EcowittGateway)
+    ws90 = FakeNode(en.EcowittWS90)
+    wh57 = FakeNode(en.EcowittWH57)
+
+    en._S['nodes'] = {
+        'gw': gateway,
+        'ws90': ws90,
+        'wh57': wh57,
+    }
+
+    # Establish an online state for all three devices.
+    gateway.setDriver('ST', 1)
+    ws90.setDriver('ST', 1)
+    wh57.setDriver('ST', 1)
+
+    # Establish a valid lightning monitoring state.
+    wh57.setDriver('ERR', 0)
+
+    # Simulate a gateway communication failure.
+    en.mark_offline()
+
+    # Verify all three devices are offline.
+    assert gateway.set['ST'][0] == 0
+    assert ws90.set['ST'][0] == 0
+    assert wh57.set['ST'][0] == 0
+
+    # Verify lightning monitoring is invalid.
+    assert wh57.set['ERR'][0] == 1
+
+    # Verify ERR is not sent to unrelated nodes.
+    assert 'ERR' not in gateway.set
+    assert 'ERR' not in ws90.set
+
+    reset()
 
 def test_node_ids_match_profile_and_drivers():
     path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'profile.json')
@@ -263,10 +312,14 @@ def test_wh57_offline_and_recovery():
     # Save the existing lightning measurements.
     previous = node.set.copy()
 
+    # Establish a previously valid monitoring state.
+    node.setDriver('ERR', 0)
+
     # Simulate the WH57 disappearing from the gateway.
     en.EcowittWH57.update(node, en.normalize({}))
 
     assert node.set['ST'][0] == 0
+    assert node.set['ERR'][0] == 1
 
     # Verify that previous lightning readings are preserved.
     for driver in ('LTNG_COUNT', 'DISTANC', 'DUR'):
@@ -305,3 +358,93 @@ def test_ws90_offline_and_recovery():
 
     assert node.set['ST'][0] == 1
     reset()
+
+def test_wh57_monitoring_default_invalid():
+    drivers = {
+        driver['driver']: driver
+        for driver in en.EcowittWH57.drivers
+    }
+
+    assert 'ERR' in drivers
+    assert drivers['ERR']['value'] == 1
+    assert drivers['ERR']['uom'] == 25
+    assert drivers['ERR']['name'] == 'Lightning Monitoring Status'
+
+
+def test_wh57_invalid_lightning_data():
+    reset()
+
+    node = FakeNode(en.EcowittWH57)
+
+    # Establish normal lightning readings.
+    en.inject_sim_strike()
+    readings = en.normalize(en.sim_livedata())
+    en.EcowittWH57.update(node, readings)
+
+    invalid_cases = [
+        {'strike_count': None},
+        {'strike_count': -1},
+        {'strike_count': True},
+        {'strike_count': 1.5},
+        {'strike_count': 'invalid'},
+        {'strike_ts': None},
+        {'strike_ts': 0},
+        {'strike_ts': -1},
+        {'strike_ts': 'invalid'},
+        {'strike_ts': (
+            datetime.now(timezone.utc) + timedelta(hours=1)
+        ).timestamp()},
+    ]
+
+    for invalid_data in invalid_cases:
+        # Establish a previously valid monitoring state.
+        node.setDriver('ERR', 0)
+
+        # Introduce invalid lightning data.
+        bad_readings = readings.copy()
+        bad_readings.update(invalid_data)
+
+        en.EcowittWH57.update(node, bad_readings)
+
+        # Sensor remains online, but monitoring is invalid.
+        assert node.set['ST'][0] == 1
+        assert node.set['ERR'][0] == 1, invalid_data
+
+    reset()
+
+
+def test_normalize_strict_lightning_data():
+    # Verify valid lightning counts.
+    for count, expected in [
+        ('0', 0),
+        ('5', 5),
+        ('5.0', 5),
+        (5, 5),
+    ]:
+        raw = {'lightning': [{'count': count}]}
+        readings = en.normalize(raw)
+        assert readings['strike_count'] == expected
+
+    # Verify invalid lightning counts are rejected.
+    for count in [
+        None, '', '--', -1, '-1', 1.5, '5.7',
+        '5abc', True, False, 'NaN', 'inf',
+    ]:
+        raw = {'lightning': [{'count': count}]}
+        readings = en.normalize(raw)
+        assert readings['strike_count'] is None, count
+
+    # Verify valid timestamps.
+    for stamp in [1797163200, '1797163200', '1797163200000']:
+        raw = {'lightning': [{'timestamp': stamp}]}
+        readings = en.normalize(raw)
+        assert readings['strike_ts'] == float(stamp)
+
+    # Verify malformed timestamps are rejected.
+    for stamp in [
+        None, '', '--', '1797163200abc',
+        True, False, 'NaN', 'inf',
+    ]:
+        raw = {'lightning': [{'timestamp': stamp}]}
+        readings = en.normalize(raw)
+        assert readings['strike_ts'] is None, stamp

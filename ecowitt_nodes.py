@@ -124,15 +124,24 @@ def parse_reading(text):
 
 
 def hours_since_epoch(stamp, now=None):
-    """Elapsed hours since a Unix timestamp (seconds or milliseconds), 2 decimals, or None."""
+    """Elapsed hours since a Unix timestamp, truncated to 2 decimals, or None."""
     value = _num(stamp)
+
     if value is None or value <= 0:
         return None
+
     if value > 1e11:
         value /= 1000.0
-    now_ts = (now or datetime.now(timezone.utc)).timestamp()
-    return round(max(0.0, (now_ts - value) / 3600.0), 2)
 
+    now_ts = (now or datetime.now(timezone.utc)).timestamp()
+
+    # Reject timestamps in the future.
+    if value > now_ts:
+        return None
+
+    # Truncate rather than round to prevent premature restart.
+    elapsed_seconds = now_ts - value
+    return int(elapsed_seconds / 36) / 100.0
 
 def _dv(driver, uom, name):
     return {'driver': driver, 'value': 0, 'uom': uom, 'name': name}
@@ -227,11 +236,18 @@ def normalize(raw):
         lightning = lightning[0] if lightning else None
     if isinstance(lightning, dict):
         out['has_wh57'] = True
-        count, _unit = parse_reading(lightning.get('count'))
-        out['strike_count'] = int(count) if count is not None else None
+                # Lightning count must be a non-negative whole number.
+        count = _num(lightning.get('count'))
+
+        if count is not None and count >= 0 and count.is_integer():
+            out['strike_count'] = int(count)
+
+        # Distance may contain a measurement unit.
         dist, unit = parse_reading(lightning.get('distance'))
         out['strike_dist'] = (dist, unit) if dist is not None else None
-        out['strike_ts'], _unit = parse_reading(lightning.get('timestamp'))
+
+        # Timestamp must be strictly numeric.
+        out['strike_ts'] = _num(lightning.get('timestamp'))
     return out
 
 
@@ -291,6 +307,7 @@ class EcowittWH57(Node):
     id = 'ecowittwh57'
     drivers = [
         _dv('ST', 25, 'Sensor Status'),
+        {'driver': 'ERR', 'value': 1, 'uom': 25, 'name': 'Lightning Monitoring Status'},
         _dv('LTNG_COUNT', 56, 'Lightning Strikes'),
         _dv('DISTANC', 83, 'Last Strike Distance'),
         _dv('DUR', 20, 'Hours Since Last Strike'),
@@ -298,20 +315,35 @@ class EcowittWH57(Node):
 
     def update(self, readings):
         if not readings.get('has_wh57'):
+            self.setDriver('ERR', 1)
             self.setDriver('ST', 0)
             return
 
         self.setDriver('ST', 1)
+
+        # Retrieve and validate lightning data.
         count = readings.get('strike_count')
-        if count is not None:
-            self.setDriver('LTNG_COUNT', count)
-        # The last strike distance and time stay valid when today's count is 0,
-        # so they are only written when the gateway reports them.
-        _set_measure(self, 'DISTANC', readings.get('strike_dist'), 'dist')
         hours = hours_since_epoch(readings.get('strike_ts'))
+
+        count_valid = (
+            isinstance(count, int)
+            and not isinstance(count, bool)
+            and count >= 0
+        )
+
+        # Invalidate monitoring if required data is unavailable.
+        if not count_valid or hours is None:
+            self.setDriver('ERR', 1)
+
+        # Update the lightning count only when valid.
+        if count_valid:
+            self.setDriver('LTNG_COUNT', count)
+
+        # Preserve previous distance and duration when unavailable.
+        _set_measure(self, 'DISTANC', readings.get('strike_dist'), 'dist')
+
         if hours is not None:
             self.setDriver('DUR', hours)
-
 
 # role, address, name, class, present-in-readings test
 NODE_SPECS = (
@@ -380,6 +412,9 @@ def stop():
 def mark_offline():
     for node in list(_S['nodes'].values()):
         try:
+            if getattr(node, 'id', None) == 'ecowittwh57':
+                node.setDriver('ERR', 1)
+
             node.setDriver('ST', 0)
         except Exception as ex:
             LOGGER.debug('Could not mark %s offline: %s', getattr(node, 'address', '?'), ex)

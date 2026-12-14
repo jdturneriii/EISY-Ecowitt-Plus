@@ -14,6 +14,19 @@
       ]
     },
     {
+      "id": "ecw_monitoring",
+      "ranges": [
+        {
+          "uom": "25",
+          "subset": "0,1",
+          "names": {
+            "0": "Valid",
+            "1": "Invalid"
+          }
+        }
+      ]
+    },
+    {
       "id": "ecw_temp",
       "ranges": [
         {
@@ -246,6 +259,11 @@
           "id": "DISTANC",
           "name": "Last Strike Distance",
           "editor": "ecw_dist"
+        },
+        {
+        "id": "ERR",
+        "name": "Lightning Monitoring Status",
+        "editor": "ecw_monitoring"
         },
         {
           "id": "DUR",
