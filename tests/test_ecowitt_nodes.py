@@ -23,16 +23,50 @@ class FakeNotices(dict):
     def delete(self, key):
         self.pop(key, None)
 
-
 class FakePoly:
     def __init__(self):
         self.Notices = FakeNotices()
+        self.nodes = {}
+        self.messages = []
 
+    def getValidAddress(self, address):
+        return address
+
+    def getValidName(self, name):
+        return name
+
+    def addNode(self, node):
+        self.nodes[node.address] = node
+
+    def db_getNodeDrivers(self, address):
+        return []
+
+    def send(self, message, topic):
+        self.messages.append((message, topic))
 
 def reset():
-    en._S.update(host='', simulate=True, started=False, nodes={}, tick=0,
-                 sim_strike={'count': 0, 'distance': None, 'ts': None},
-                 warned=set(), logged_raw=False, net_fail=0)
+    en._S.update(
+        host='',
+        simulate=True,
+        started=False,
+        nodes={},
+        tick=0,
+        sim_strike={
+            'count': 0,
+            'distance': None,
+            'ts': None
+        },
+        warned=set(),
+        logged_raw=False,
+        net_fail=0,
+        persist_dir=None,
+        lightning_history=None,
+        persist_ok=False,
+        history_dirty=False,
+        pending_strike=None,
+        monitor_window=None,
+        simulation_validity=False
+    )
 
 
 def test_parse_reading():
@@ -156,7 +190,7 @@ def test_wh57_without_strike_reports_zero_and_leaves_distance_and_hours_unset():
     reset()
     node = FakeNode(en.EcowittWH57)
     en.EcowittWH57.update(node, en.normalize(en.sim_livedata()))
-    assert node.set['LTNG_COUNT'][0] == 0
+    assert node.set['PULSCNT'][0] == 0
     assert 'DISTANC' not in node.set
     assert 'DUR' not in node.set
 
@@ -166,7 +200,7 @@ def test_wh57_with_strike():
     en.inject_sim_strike(datetime.now(timezone.utc) - timedelta(hours=1))
     node = FakeNode(en.EcowittWH57)
     en.EcowittWH57.update(node, en.normalize(en.sim_livedata()))
-    assert node.set['LTNG_COUNT'][0] == 1
+    assert node.set['PULSCNT'][0] == 1
     assert node.set['DISTANC'] == (5.0, 83)
     assert abs(node.set['DUR'][0] - 1.0) < 0.05
 
@@ -223,7 +257,7 @@ def test_standard_ids_used_where_available():
     ws90 = {d['driver'] for d in en.EcowittWS90.drivers}
     wh57 = {d['driver'] for d in en.EcowittWH57.drivers}
     assert {'CLITEMP', 'CLIHUM', 'SPEED', 'WINDDIR'} <= ws90
-    assert {'DISTANC', 'DUR'} <= wh57
+    assert {'DISTANC', 'DUR', 'PULSCNT', 'ERR', 'TIME'} <= wh57
 
 
 class FakeResp:
@@ -289,15 +323,15 @@ def test_configure_real_gateway_cleans_host():
     assert en.configure(poly, 'ctl', {'gateway_host': '192.168.1.5', 'simulation': 'false'}) is False
     reset()
 
-
-def test_configure_false_without_host_stays_simulated_and_warns():
+def test_configure_false_without_host_does_not_simulate_and_warns():
     reset()
     poly = FakePoly()
     en.configure(poly, 'ctl', {'gateway_host': '', 'simulation': 'false'})
-    assert en.is_simulating()
+
+    assert not en.is_simulating()
     assert en.CONFIG_NOTICE_KEY in poly.Notices
-    assert en.SIM_NOTICE_KEY in poly.Notices
-    reset()
+    assert en.SIM_NOTICE_KEY not in poly.Notices
+
 def test_wh57_offline_and_recovery():
     reset()
     node = FakeNode(en.EcowittWH57)
@@ -314,21 +348,25 @@ def test_wh57_offline_and_recovery():
 
     # Establish a previously valid monitoring state.
     node.setDriver('ERR', 0)
+    node.setDriver('TIME', 8.50)
 
     # Simulate the WH57 disappearing from the gateway.
     en.EcowittWH57.update(node, en.normalize({}))
 
     assert node.set['ST'][0] == 0
     assert node.set['ERR'][0] == 1
+    assert node.set['TIME'][0] == 0
 
     # Verify that previous lightning readings are preserved.
-    for driver in ('LTNG_COUNT', 'DISTANC', 'DUR'):
+    for driver in ('PULSCNT', 'DISTANC', 'DUR'):
         assert node.set[driver] == previous[driver]
 
     # Simulate the WH57 returning online.
     en.EcowittWH57.update(node, readings)
 
     assert node.set['ST'][0] == 1
+    assert node.set['ERR'][0] == 1
+    assert node.set['TIME'][0] == 0
     reset()
 
 def test_ws90_offline_and_recovery():
@@ -365,6 +403,8 @@ def test_wh57_monitoring_default_invalid():
         for driver in en.EcowittWH57.drivers
     }
 
+    assert drivers['TIME']['value'] == 0
+    assert drivers['TIME']['uom'] == 20
     assert 'ERR' in drivers
     assert drivers['ERR']['value'] == 1
     assert drivers['ERR']['uom'] == 25
@@ -399,6 +439,7 @@ def test_wh57_invalid_lightning_data():
     for invalid_data in invalid_cases:
         # Establish a previously valid monitoring state.
         node.setDriver('ERR', 0)
+        node.setDriver('TIME', 8.50)
 
         # Introduce invalid lightning data.
         bad_readings = readings.copy()
@@ -409,6 +450,7 @@ def test_wh57_invalid_lightning_data():
         # Sensor remains online, but monitoring is invalid.
         assert node.set['ST'][0] == 1
         assert node.set['ERR'][0] == 1, invalid_data
+        assert node.set['TIME'][0] == 0, invalid_data
 
     reset()
 
@@ -448,3 +490,2515 @@ def test_normalize_strict_lightning_data():
         raw = {'lightning': [{'timestamp': stamp}]}
         readings = en.normalize(raw)
         assert readings['strike_ts'] is None, stamp
+
+
+def test_new_lightning_history():
+    history = en._new_lightning_history()
+
+    assert history['schema_version'] == en.PERSIST_SCHEMA_VERSION
+    assert history['gateway_host'] is None
+    assert history['last_strike_ts'] is None
+    assert history['last_strike_distance'] is None
+    assert history['last_strike_distance_uom'] is None
+    assert history['last_strike_count'] is None
+    assert history['last_successful_monitor_ts'] is None
+    assert history['continuous_monitoring_since_ts'] is None
+
+    # Each call must return an independent dictionary.
+    second = en._new_lightning_history()
+    history['last_strike_count'] = 5
+    assert second['last_strike_count'] is None
+
+def test_lightning_history_path(tmp_path, monkeypatch):
+    monkeypatch.setitem(en._S, 'persist_dir', str(tmp_path))
+
+    sim_path = en._lightning_history_path(True)
+    live_path = en._lightning_history_path(False)
+
+    assert sim_path == str(tmp_path / 'lightning_simulation.json')
+    assert live_path == str(tmp_path / 'lightning_live.json')
+    assert sim_path != live_path
+
+    # Selecting a path must not create a history file.
+    assert not (tmp_path / 'lightning_simulation.json').exists()
+    assert not (tmp_path / 'lightning_live.json').exists()
+
+    # Persistence directory has not been initialized.
+    monkeypatch.setitem(en._S, 'persist_dir', None)
+
+    assert en._lightning_history_path(True) is None
+    assert en._lightning_history_path(False) is None
+
+def test_lightning_history_write_read(tmp_path):
+    path = str(tmp_path / 'lightning_simulation.json')
+    history = en._new_lightning_history()
+
+    # Write initial history.
+    assert en._atomic_write_json(path, history) is True
+    assert (tmp_path / 'lightning_simulation.json').exists()
+
+    # Read history and verify all fields survived.
+    loaded = en._read_lightning_history(path)
+    assert loaded == history
+
+    # Modify history and replace the existing file.
+    history['last_strike_count'] = 3
+    history['last_strike_ts'] = 1700000000
+    history['last_strike_distance'] = 12.5
+    history['last_strike_distance_uom'] = 83
+
+    assert en._atomic_write_json(path, history) is True
+
+    # Verify the updated history.
+    loaded = en._read_lightning_history(path)
+    assert loaded == history
+
+    # Verify that no temporary files remain.
+    assert list(tmp_path.glob('.lightning_*.tmp')) == []
+
+def test_lightning_history_read_invalid(tmp_path):
+    path = tmp_path / 'lightning_simulation.json'
+
+    # Missing history file.
+    assert en._read_lightning_history(str(path)) is None
+
+    # Empty history file.
+    path.write_text('', encoding='utf-8')
+    assert en._read_lightning_history(str(path)) is None
+
+    # Corrupted or partially written JSON.
+    path.write_text('{"last_strike_count":', encoding='utf-8')
+    assert en._read_lightning_history(str(path)) is None
+
+    # Valid JSON, but incorrect data structure.
+    for content in ('[]', 'null', '123', '"invalid"'):
+        path.write_text(content, encoding='utf-8')
+        assert en._read_lightning_history(str(path)) is None
+
+    # No persistence path supplied.
+    assert en._read_lightning_history(None) is None
+
+def test_lightning_history_write_failure(tmp_path, monkeypatch):
+    path = str(tmp_path / 'lightning_simulation.json')
+    history = en._new_lightning_history()
+    history['last_strike_count'] = 3
+
+    # Save the original history successfully.
+    assert en._atomic_write_json(path, history) is True
+
+    # Prepare updated history.
+    updated = history.copy()
+    updated['last_strike_count'] = 4
+
+    # Simulate a filesystem failure during replacement.
+    def fail_replace(*args, **kwargs):
+        raise OSError('Simulated file replacement failure')
+
+    monkeypatch.setattr(en.os, 'replace', fail_replace)
+
+    # The attempted update must fail safely.
+    assert en._atomic_write_json(path, updated) is False
+
+    # Original history must remain intact.
+    assert en._read_lightning_history(path) == history
+
+    # Failed writes must not leave temporary files behind.
+    assert list(tmp_path.glob('.lightning_*.tmp')) == []
+
+def test_lightning_history_validation():
+    history = en._new_lightning_history()
+
+    # Empty simulation history is structurally valid.
+    assert en._validate_lightning_history(
+        history, True, ''
+    ) is True
+
+    # Populate valid lightning history.
+    history.update({
+        'last_strike_ts': 1700000000,
+        'last_strike_count': 3,
+        'last_strike_distance': 12.5,
+        'last_strike_distance_uom': 83,
+        'last_successful_monitor_ts': 1700000100,
+        'continuous_monitoring_since_ts': 1700000000,
+    })
+
+    assert en._validate_lightning_history(
+        history, True, ''
+    ) is True
+
+    # Test invalid field values.
+    invalid_values = [
+        ('schema_version', 999),
+        ('schema_version', True),
+        ('last_strike_ts', -1),
+        ('last_strike_ts', 99999999999),
+        ('last_strike_ts', '1700000000'),
+        ('last_strike_ts', float('nan')),
+        ('last_strike_count', -1),
+        ('last_strike_count', 2.5),
+        ('last_strike_count', True),
+        ('last_strike_distance', -5),
+        ('last_strike_distance', float('inf')),
+        ('last_strike_distance_uom', 999),
+        ('last_strike_distance_uom', None),
+        ('continuous_monitoring_since_ts', 1700000200),
+        ('last_successful_monitor_ts', None),
+    ]
+
+    for field, value in invalid_values:
+        invalid = history.copy()
+        invalid[field] = value
+
+        assert en._validate_lightning_history(
+            invalid, True, ''
+        ) is False, f'Accepted invalid {field}: {value}'
+
+    # Missing required fields.
+    for field in history:
+        invalid = history.copy()
+        del invalid[field]
+
+        assert en._validate_lightning_history(
+            invalid, True, ''
+        ) is False, f'Accepted missing field: {field}'
+
+def test_lightning_history_gateway_association():
+    history = en._new_lightning_history()
+
+    # Simulation history must not be associated with a gateway.
+    assert en._validate_lightning_history(
+        history, True, ''
+    ) is True
+
+    # Simulation history cannot be used for live monitoring.
+    assert en._validate_lightning_history(
+        history, False, '192.168.1.50'
+    ) is False
+
+    # Associate history with a live gateway.
+    history['gateway_host'] = '192.168.1.50'
+
+    assert en._validate_lightning_history(
+        history, False, '192.168.1.50'
+    ) is True
+
+    # Reject history from a different gateway.
+    assert en._validate_lightning_history(
+        history, False, '192.168.1.51'
+    ) is False
+
+    # Reject live monitoring without a gateway address.
+    assert en._validate_lightning_history(
+        history, False, ''
+    ) is False
+
+    # Live history cannot be used for simulation.
+    assert en._validate_lightning_history(
+        history, True, ''
+    ) is False
+
+
+def test_lightning_history_initialize_new(tmp_path, monkeypatch):
+    monkeypatch.setitem(en._S, 'persist_dir', str(tmp_path))
+    monkeypatch.setitem(en._S, 'lightning_history', None)
+    monkeypatch.setitem(en._S, 'persist_ok', False)
+
+    # Initialize simulation history.
+    assert en._initialize_lightning_history(True, '') is True
+    assert en._S['persist_ok'] is True
+
+    sim_history = en._S['lightning_history']
+    assert sim_history == en._new_lightning_history()
+
+    sim_path = tmp_path / 'lightning_simulation.json'
+    assert sim_path.exists()
+    assert en._read_lightning_history(str(sim_path)) == sim_history
+
+    # Initialize live history.
+    host = '192.168.1.50'
+
+    assert en._initialize_lightning_history(False, host) is True
+    assert en._S['persist_ok'] is True
+
+    live_history = en._S['lightning_history']
+    assert live_history['gateway_host'] == host
+    assert live_history['last_strike_ts'] is None
+    assert live_history['continuous_monitoring_since_ts'] is None
+
+    live_path = tmp_path / 'lightning_live.json'
+    assert live_path.exists()
+    assert en._read_lightning_history(str(live_path)) == live_history
+
+    # Simulation history must remain unchanged.
+    assert en._read_lightning_history(str(sim_path)) == sim_history
+
+def test_lightning_history_restore(tmp_path, monkeypatch):
+    monkeypatch.setitem(en._S, 'persist_dir', str(tmp_path))
+    monkeypatch.setitem(en._S, 'lightning_history', None)
+    monkeypatch.setitem(en._S, 'persist_ok', False)
+
+    host = '192.168.1.50'
+    path = str(tmp_path / 'lightning_live.json')
+
+    # Create previously saved lightning history.
+    history = en._new_lightning_history()
+    history.update({
+        'gateway_host': host,
+        'last_strike_ts': 1700000000,
+        'last_strike_count': 7,
+        'last_strike_distance': 12.5,
+        'last_strike_distance_uom': 83,
+        'last_successful_monitor_ts': 1700000100,
+        'continuous_monitoring_since_ts': 1700000000,
+    })
+
+    assert en._atomic_write_json(path, history) is True
+
+    # Simulate plugin startup with existing history.
+    assert en._initialize_lightning_history(False, host) is True
+    assert en._S['persist_ok'] is True
+
+    restored = en._S['lightning_history']
+
+    # Historical lightning information must survive.
+    assert restored['gateway_host'] == host
+    assert restored['last_strike_ts'] == 1700000000
+    assert restored['last_strike_count'] == 7
+    assert restored['last_strike_distance'] == 12.5
+    assert restored['last_strike_distance_uom'] == 83
+    assert restored['last_successful_monitor_ts'] == 1700000100
+
+    # Monitoring continuity must not survive a restart.
+    assert restored['continuous_monitoring_since_ts'] is None
+
+    # Verify that the reset was also saved to disk.
+    assert en._read_lightning_history(path) == restored
+
+def test_lightning_history_initialize_invalid(tmp_path, monkeypatch):
+    monkeypatch.setitem(en._S, 'persist_dir', str(tmp_path))
+    monkeypatch.setitem(en._S, 'lightning_history', None)
+    monkeypatch.setitem(en._S, 'persist_ok', False)
+
+    path = tmp_path / 'lightning_live.json'
+    host = '192.168.1.50'
+
+    # Test corrupted history.
+    corrupted = '{"last_strike_count":'
+    path.write_text(corrupted, encoding='utf-8')
+
+    assert en._initialize_lightning_history(False, host) is False
+    assert en._S['persist_ok'] is False
+    assert en._S['lightning_history'] is None
+
+    # Preserve the corrupted file for investigation.
+    assert path.read_text(encoding='utf-8') == corrupted
+
+    # Test history belonging to a different gateway.
+    history = en._new_lightning_history()
+    history['gateway_host'] = '192.168.1.51'
+
+    assert en._atomic_write_json(str(path), history) is True
+
+    assert en._initialize_lightning_history(False, host) is False
+    assert en._S['persist_ok'] is False
+    assert en._S['lightning_history'] is None
+
+    # Preserve the other gateway's history.
+    assert en._read_lightning_history(str(path)) == history
+
+    # Test missing gateway configuration.
+    assert en._initialize_lightning_history(False, '') is False
+    assert en._S['persist_ok'] is False
+
+    # Test missing persistence directory.
+    monkeypatch.setitem(en._S, 'persist_dir', None)
+
+    assert en._initialize_lightning_history(True, '') is False
+    assert en._S['persist_ok'] is False
+
+def test_lightning_history_initialize_write_failure(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setitem(en._S, 'persist_dir', str(tmp_path))
+    monkeypatch.setitem(en._S, 'lightning_history', None)
+    monkeypatch.setitem(en._S, 'persist_ok', False)
+
+    # Simulate an unsuccessful history write.
+    def fail_write(path, data):
+        return False
+
+    monkeypatch.setattr(en, '_atomic_write_json', fail_write)
+
+    # Simulation initialization must report failure.
+    assert en._initialize_lightning_history(True, '') is False
+    assert en._S['persist_ok'] is False
+
+    # Live initialization must also report failure.
+    host = '192.168.1.50'
+
+    assert en._initialize_lightning_history(False, host) is False
+    assert en._S['persist_ok'] is False
+
+    # Neither history file should exist.
+    assert not (tmp_path / 'lightning_simulation.json').exists()
+    assert not (tmp_path / 'lightning_live.json').exists()
+
+def test_refresh_live_without_gateway(tmp_path, monkeypatch):
+    reset()
+    poly = FakePoly()
+
+    monkeypatch.setitem(en._S, 'persist_dir', str(tmp_path))
+    monkeypatch.setitem(en._S, 'simulate', False)
+    monkeypatch.setitem(en._S, 'host', '')
+    monkeypatch.setitem(en._S, 'started', True)
+
+    calls = {
+        'simulation': 0,
+        'network': 0,
+        'offline': 0,
+    }
+
+    def fake_sim_livedata():
+        calls['simulation'] += 1
+        return {}
+
+    def fake_fetch_livedata(host):
+        calls['network'] += 1
+        return {}
+
+    def fake_mark_offline():
+        calls['offline'] += 1
+
+    monkeypatch.setattr(en, 'sim_livedata', fake_sim_livedata)
+    monkeypatch.setattr(en, 'fetch_livedata', fake_fetch_livedata)
+    monkeypatch.setattr(en, 'mark_offline', fake_mark_offline)
+
+    en.refresh(poly, 'ctl')
+
+    assert calls['simulation'] == 0
+    assert calls['network'] == 0
+    assert calls['offline'] == 1
+
+def test_refresh_initializes_persistence(tmp_path, monkeypatch):
+    reset()
+    poly = FakePoly()
+
+    monkeypatch.setitem(en._S, 'persist_dir', str(tmp_path))
+    monkeypatch.setitem(en._S, 'lightning_history', None)
+    monkeypatch.setitem(en._S, 'persist_ok', False)
+    monkeypatch.setitem(en._S, 'simulate', True)
+    monkeypatch.setitem(en._S, 'host', '')
+    monkeypatch.setitem(en._S, 'started', True)
+
+    # First refresh must initialize persistence.
+    en.refresh(poly, 'ctl')
+
+    assert en._S['persist_ok'] is True
+    assert en._S['lightning_history'] is not None
+    assert en.PERSIST_NOTICE_KEY not in poly.Notices
+
+    path = tmp_path / 'lightning_simulation.json'
+
+    assert path.exists()
+    assert en._read_lightning_history(str(path)) == en._S['lightning_history']
+
+    original_history = en._S['lightning_history']
+
+    # Subsequent refresh must not reinitialize history.
+    en.refresh(poly, 'ctl')
+
+    assert en._S['persist_ok'] is True
+    assert en._S['lightning_history'] is original_history
+
+    # Live history must not be created during simulation.
+    assert not (tmp_path / 'lightning_live.json').exists()
+
+def test_refresh_persistence_failure_recovery(tmp_path, monkeypatch):
+    reset()
+    poly = FakePoly()
+
+    monkeypatch.setitem(en._S, 'persist_dir', str(tmp_path))
+    monkeypatch.setitem(en._S, 'lightning_history', None)
+    monkeypatch.setitem(en._S, 'persist_ok', False)
+    monkeypatch.setitem(en._S, 'simulate', True)
+    monkeypatch.setitem(en._S, 'host', '')
+    monkeypatch.setitem(en._S, 'started', True)
+
+    original_write = en._atomic_write_json
+
+    # Simulate a temporary persistence write failure.
+    def fail_write(path, data):
+        return False
+
+    monkeypatch.setattr(en, '_atomic_write_json', fail_write)
+
+    en.refresh(poly, 'ctl')
+
+    assert en._S['persist_ok'] is False
+    assert en.PERSIST_NOTICE_KEY in poly.Notices
+
+    path = tmp_path / 'lightning_simulation.json'
+    assert not path.exists()
+
+    # Weather processing must continue despite the failure.
+    assert 'ws90' in en._S['nodes']
+    assert 'wh57' in en._S['nodes']
+
+    # Restore normal file writing.
+    monkeypatch.setattr(en, '_atomic_write_json', original_write)
+
+    # The next refresh must recover automatically.
+    en.refresh(poly, 'ctl')
+
+    assert en._S['persist_ok'] is True
+    assert en.PERSIST_NOTICE_KEY not in poly.Notices
+    assert path.exists()
+    assert en._read_lightning_history(str(path)) == en._S['lightning_history']
+
+def test_normalize_epoch():
+    now = datetime(2026, 12, 13, 12, 0, 0, tzinfo=timezone.utc)
+    stamp = (now - timedelta(hours=2)).timestamp()
+
+    # Valid timestamps in seconds.
+    assert en._normalize_epoch(stamp, now) == stamp
+    assert en._normalize_epoch(str(stamp), now) == stamp
+
+    # Valid timestamps in milliseconds.
+    assert en._normalize_epoch(stamp * 1000, now) == stamp
+    assert en._normalize_epoch(str(stamp * 1000), now) == stamp
+
+    # Current timestamp is valid.
+    assert en._normalize_epoch(now.timestamp(), now) == now.timestamp()
+
+    # Reject missing, malformed and invalid timestamps.
+    for invalid in (
+        None,
+        '',
+        '--',
+        'invalid',
+        True,
+        False,
+        0,
+        -1,
+        float('nan'),
+        float('inf'),
+        float('-inf'),
+    ):
+        assert en._normalize_epoch(invalid, now) is None
+
+    # Reject future timestamps in both formats.
+    future = (now + timedelta(seconds=1)).timestamp()
+
+    assert en._normalize_epoch(future, now) is None
+    assert en._normalize_epoch(future * 1000, now) is None
+
+def test_record_first_lightning_observation():
+    history = en._new_lightning_history()
+
+    now = datetime(2026, 12, 13, 12, 0, 0, tzinfo=timezone.utc)
+    stamp = (now - timedelta(hours=2)).timestamp()
+
+    readings = {
+        'has_wh57': True,
+        'strike_count': 3,
+        'strike_dist': (12.5, 'km'),
+        'strike_ts': stamp,
+    }
+
+    assert en._record_lightning_observation(
+        history, readings, now
+    ) is True
+
+    # Verify recorded lightning information.
+    assert history['last_strike_ts'] == stamp
+    assert history['last_strike_count'] == 3
+    assert history['last_strike_distance'] == 12.5
+    assert history['last_strike_distance_uom'] == 83
+
+    # Recording a strike must not establish monitoring continuity.
+    assert history['last_successful_monitor_ts'] is None
+    assert history['continuous_monitoring_since_ts'] is None
+
+    # Verify the resulting history remains valid.
+    assert en._validate_lightning_history(
+        history, True, '', now
+    ) is True
+
+def test_record_newer_lightning_observation():
+    history = en._new_lightning_history()
+
+    now = datetime(2026, 12, 13, 12, 0, 0, tzinfo=timezone.utc)
+    first_stamp = (now - timedelta(hours=2)).timestamp()
+    second_stamp = (now - timedelta(minutes=30)).timestamp()
+
+    # Record the first observation.
+    readings = {
+        'has_wh57': True,
+        'strike_count': 3,
+        'strike_dist': (12.5, 'km'),
+        'strike_ts': first_stamp,
+    }
+
+    assert en._record_lightning_observation(
+        history, readings, now
+    ) is True
+
+    # Record a newer lightning strike.
+    readings.update({
+        'strike_count': 4,
+        'strike_dist': (5.2, 'mi'),
+        'strike_ts': second_stamp * 1000,
+    })
+
+    assert en._record_lightning_observation(
+        history, readings, now
+    ) is True
+
+    # Verify that the newer strike replaces the previous one.
+    assert history['last_strike_ts'] == second_stamp
+    assert history['last_strike_count'] == 4
+    assert history['last_strike_distance'] == 5.2
+    assert history['last_strike_distance_uom'] == 116
+
+    # Monitoring continuity must remain unchanged.
+    assert history['last_successful_monitor_ts'] is None
+    assert history['continuous_monitoring_since_ts'] is None
+
+    assert en._validate_lightning_history(
+        history, True, '', now
+    ) is True
+
+def test_record_repeated_lightning_observation():
+    history = en._new_lightning_history()
+
+    now = datetime(2026, 12, 13, 12, 0, 0, tzinfo=timezone.utc)
+    stamp = (now - timedelta(hours=2)).timestamp()
+
+    readings = {
+        'has_wh57': True,
+        'strike_count': 3,
+        'strike_dist': (12.5, 'km'),
+        'strike_ts': stamp,
+    }
+
+    # Record the initial observation.
+    assert en._record_lightning_observation(
+        history, readings, now
+    ) is True
+
+    original_history = history.copy()
+
+    # Receive the same observation 30 seconds later.
+    later = now + timedelta(seconds=30)
+
+    assert en._record_lightning_observation(
+        history, readings, later
+    ) is True
+
+    assert history == original_history
+
+    # Receive the same strike with missing distance.
+    readings['strike_dist'] = None
+
+    assert en._record_lightning_observation(
+        history, readings, later
+    ) is True
+
+    assert history == original_history
+
+    # Receive the same strike with a different distance.
+    readings['strike_dist'] = (8.0, 'km')
+
+    assert en._record_lightning_observation(
+        history, readings, later
+    ) is True
+
+    assert history == original_history
+
+def test_record_older_lightning_observation():
+    history = en._new_lightning_history()
+
+    now = datetime(2026, 12, 13, 12, 0, 0, tzinfo=timezone.utc)
+    stamp = (now - timedelta(minutes=30)).timestamp()
+
+    readings = {
+        'has_wh57': True,
+        'strike_count': 5,
+        'strike_dist': (8.0, 'km'),
+        'strike_ts': stamp,
+    }
+
+    # Record the most recent known strike.
+    assert en._record_lightning_observation(
+        history, readings, now
+    ) is True
+
+    original_history = history.copy()
+
+    # Receive an older strike observation.
+    readings.update({
+        'strike_count': 3,
+        'strike_dist': (20.0, 'km'),
+        'strike_ts': (now - timedelta(hours=8)).timestamp(),
+    })
+
+    assert en._record_lightning_observation(
+        history, readings, now
+    ) is False
+
+    # All previously recorded information must remain intact.
+    assert history == original_history
+
+    assert en._validate_lightning_history(
+        history, True, '', now
+    ) is True
+
+def test_record_lightning_daily_count_reset():
+    history = en._new_lightning_history()
+
+    now = datetime(2026, 12, 13, 23, 55, 0, tzinfo=timezone.utc)
+    stamp = (now - timedelta(minutes=30)).timestamp()
+
+    readings = {
+        'has_wh57': True,
+        'strike_count': 7,
+        'strike_dist': (12.5, 'km'),
+        'strike_ts': stamp,
+    }
+
+    # Record lightning history before midnight.
+    assert en._record_lightning_observation(
+        history, readings, now
+    ) is True
+
+    # Simulate a daily count reset after midnight.
+    later = now + timedelta(minutes=10)
+
+    readings.update({
+        'strike_count': 0,
+        'strike_dist': None,
+    })
+
+    assert en._record_lightning_observation(
+        history, readings, later
+    ) is True
+
+    # Count resets, but historical strike information survives.
+    assert history['last_strike_count'] == 0
+    assert history['last_strike_ts'] == stamp
+    assert history['last_strike_distance'] == 12.5
+    assert history['last_strike_distance_uom'] == 83
+
+    # Verify elapsed time continues from the original strike.
+    assert en.hours_since_epoch(
+        history['last_strike_ts'], later
+    ) == 0.66
+
+    assert en._validate_lightning_history(
+        history, True, '', later
+    ) is True
+
+def test_record_invalid_lightning_observation():
+    history = en._new_lightning_history()
+
+    now = datetime(2026, 12, 13, 12, 0, 0, tzinfo=timezone.utc)
+    stamp = (now - timedelta(hours=2)).timestamp()
+
+    readings = {
+        'has_wh57': True,
+        'strike_count': 3,
+        'strike_dist': (12.5, 'km'),
+        'strike_ts': stamp,
+    }
+
+    # Establish valid lightning history.
+    assert en._record_lightning_observation(
+        history, readings, now
+    ) is True
+
+    original_history = history.copy()
+
+    invalid_cases = [
+        {'has_wh57': False},
+        {'strike_count': None},
+        {'strike_count': -1},
+        {'strike_count': 2.5},
+        {'strike_count': True},
+        {'strike_count': '3'},
+        {'strike_ts': None},
+        {'strike_ts': 0},
+        {'strike_ts': -1},
+        {'strike_ts': '--'},
+        {'strike_ts': float('nan')},
+        {'strike_ts': float('inf')},
+        {'strike_ts': now.timestamp() + 60},
+    ]
+
+    for changes in invalid_cases:
+        invalid_readings = readings.copy()
+        invalid_readings.update(changes)
+
+        assert en._record_lightning_observation(
+            history, invalid_readings, now
+        ) is False, changes
+
+        # Invalid observations must not alter history.
+        assert history == original_history, changes
+
+def test_record_lightning_invalid_distance():
+    now = datetime(2026, 12, 13, 12, 0, 0, tzinfo=timezone.utc)
+    first_stamp = (now - timedelta(hours=2)).timestamp()
+    second_stamp = (now - timedelta(minutes=30)).timestamp()
+
+    invalid_distances = [
+        None,
+        (-1.0, 'km'),
+        (float('nan'), 'km'),
+        (float('inf'), 'km'),
+        (True, 'km'),
+        ('12.5', 'km'),
+        (12.5, 'unknown'),
+    ]
+
+    for distance in invalid_distances:
+        history = en._new_lightning_history()
+
+        # Establish a valid previous strike.
+        readings = {
+            'has_wh57': True,
+            'strike_count': 3,
+            'strike_dist': (12.5, 'km'),
+            'strike_ts': first_stamp,
+        }
+
+        assert en._record_lightning_observation(
+            history, readings, now
+        ) is True
+
+        # Receive a newer strike with invalid distance.
+        readings.update({
+            'strike_count': 4,
+            'strike_dist': distance,
+            'strike_ts': second_stamp,
+        })
+
+        assert en._record_lightning_observation(
+            history, readings, now
+        ) is True, distance
+
+        # The new strike must still be recorded.
+        assert history['last_strike_ts'] == second_stamp
+        assert history['last_strike_count'] == 4
+
+        # Do not associate an old distance with a new strike.
+        assert history['last_strike_distance'] is None
+        assert history['last_strike_distance_uom'] is None
+
+        assert en._validate_lightning_history(
+            history, True, '', now
+        ) is True
+
+def test_record_lightning_count_increase_same_timestamp():
+    history = en._new_lightning_history()
+
+    now = datetime(2026, 12, 13, 12, 0, 0, tzinfo=timezone.utc)
+    stamp = (now - timedelta(hours=2)).timestamp()
+
+    readings = {
+        'has_wh57': True,
+        'strike_count': 3,
+        'strike_dist': (12.5, 'km'),
+        'strike_ts': stamp,
+    }
+
+    # Establish valid lightning history.
+    assert en._record_lightning_observation(
+        history, readings, now
+    ) is True
+
+    original_history = history.copy()
+
+    # Count increases without a corresponding timestamp change.
+    readings['strike_count'] = 4
+
+    later = now + timedelta(seconds=30)
+
+    assert en._record_lightning_observation(
+        history, readings, later
+    ) is False
+
+    # Preserve the previously verified history.
+    assert history == original_history
+
+def test_record_lightning_no_initial_strikes():
+    history = en._new_lightning_history()
+
+    now = datetime(2026, 12, 13, 12, 0, 0, tzinfo=timezone.utc)
+
+    readings = {
+        'has_wh57': True,
+        'strike_count': 0,
+        'strike_dist': None,
+        'strike_ts': None,
+    }
+
+    assert en._record_lightning_observation(
+        history, readings, now
+    ) is True
+
+    # No lightning strike has been recorded.
+    assert history['last_strike_ts'] is None
+    assert history['last_strike_count'] == 0
+    assert history['last_strike_distance'] is None
+    assert history['last_strike_distance_uom'] is None
+
+    # A zero count does not establish monitoring continuity.
+    assert history['last_successful_monitor_ts'] is None
+    assert history['continuous_monitoring_since_ts'] is None
+
+    assert en._validate_lightning_history(
+        history, True, '', now
+    ) is True
+
+def test_record_lightning_missing_timestamp_with_history():
+    history = en._new_lightning_history()
+
+    now = datetime(2026, 12, 13, 12, 0, 0, tzinfo=timezone.utc)
+    stamp = (now - timedelta(hours=2)).timestamp()
+
+    readings = {
+        'has_wh57': True,
+        'strike_count': 3,
+        'strike_dist': (12.5, 'km'),
+        'strike_ts': stamp,
+    }
+
+    # Establish valid lightning history.
+    assert en._record_lightning_observation(
+        history, readings, now
+    ) is True
+
+    original_history = history.copy()
+
+    # Simulate a gateway losing its previous strike information.
+    readings.update({
+        'strike_count': 0,
+        'strike_dist': None,
+        'strike_ts': None,
+    })
+
+    later = now + timedelta(seconds=30)
+
+    assert en._record_lightning_observation(
+        history, readings, later
+    ) is False
+
+    # Previously recorded lightning history must survive.
+    assert history == original_history
+
+    assert en._validate_lightning_history(
+        history, True, '', later
+    ) is True
+
+def test_record_lightning_malformed_distance():
+    now = datetime(2026, 12, 13, 12, 0, 0, tzinfo=timezone.utc)
+    stamp = (now - timedelta(minutes=30)).timestamp()
+
+    malformed_distances = [
+        (),
+        (12.5,),
+        (12.5, 'km', 'extra'),
+        [],
+        [12.5],
+        [12.5, 'km', 'extra'],
+        12.5,
+        True,
+        '12.5 km',
+        {'value': 12.5, 'unit': 'km'},
+    ]
+
+    for distance in malformed_distances:
+        history = en._new_lightning_history()
+
+        readings = {
+            'has_wh57': True,
+            'strike_count': 1,
+            'strike_dist': distance,
+            'strike_ts': stamp,
+        }
+
+        # Malformed distance must not prevent strike recording.
+        assert en._record_lightning_observation(
+            history, readings, now
+        ) is True, distance
+
+        assert history['last_strike_ts'] == stamp
+        assert history['last_strike_count'] == 1
+        assert history['last_strike_distance'] is None
+        assert history['last_strike_distance_uom'] is None
+
+        assert en._validate_lightning_history(
+            history, True, '', now
+        ) is True
+
+def test_save_lightning_observation(tmp_path, monkeypatch):
+    reset()
+
+    monkeypatch.setitem(en._S, 'persist_dir', str(tmp_path))
+    monkeypatch.setitem(en._S, 'simulate', True)
+    monkeypatch.setitem(en._S, 'host', '')
+
+    # Initialize persistent simulation history.
+    assert en._initialize_lightning_history(True, '') is True
+
+    original_history = en._S['lightning_history']
+
+    now = datetime(2026, 12, 13, 12, 0, 0, tzinfo=timezone.utc)
+    stamp = (now - timedelta(minutes=30)).timestamp()
+
+    readings = {
+        'has_wh57': True,
+        'strike_count': 1,
+        'strike_dist': (12.5, 'km'),
+        'strike_ts': stamp,
+    }
+
+    # Record and persist the lightning observation.
+    assert en._save_lightning_observation(readings, now) is True
+
+    history = en._S['lightning_history']
+
+    # Verify the committed in-memory history.
+    assert history['last_strike_ts'] == stamp
+    assert history['last_strike_count'] == 1
+    assert history['last_strike_distance'] == 12.5
+    assert history['last_strike_distance_uom'] == 83
+
+    # Verify that the original history was not modified.
+    assert history is not original_history
+    assert original_history['last_strike_ts'] is None
+    assert original_history['last_strike_count'] is None
+
+    # Verify the saved file matches the committed history.
+    path = en._lightning_history_path(True)
+
+    assert en._read_lightning_history(path) == history
+    assert en._S['persist_ok'] is True
+
+    # Simulation must not create a live history file.
+    assert not (tmp_path / en.PERSIST_LIVE_FILE).exists()
+
+    # Saving a strike does not establish monitoring continuity.
+    assert history['last_successful_monitor_ts'] is None
+    assert history['continuous_monitoring_since_ts'] is None
+
+def test_save_unchanged_lightning_observation(tmp_path, monkeypatch):
+    reset()
+
+    monkeypatch.setitem(en._S, 'persist_dir', str(tmp_path))
+    monkeypatch.setitem(en._S, 'simulate', True)
+    monkeypatch.setitem(en._S, 'host', '')
+
+    assert en._initialize_lightning_history(True, '') is True
+
+    now = datetime(2026, 12, 13, 12, 0, 0, tzinfo=timezone.utc)
+    stamp = (now - timedelta(minutes=30)).timestamp()
+
+    readings = {
+        'has_wh57': True,
+        'strike_count': 1,
+        'strike_dist': (12.5, 'km'),
+        'strike_ts': stamp,
+    }
+
+    # Save the initial observation.
+    assert en._save_lightning_observation(readings, now) is True
+
+    original_history = en._S['lightning_history']
+    original_contents = original_history.copy()
+
+    # Track subsequent disk write attempts.
+    write_calls = []
+
+    def track_write(path, data):
+        write_calls.append((path, data))
+        return True
+
+    monkeypatch.setattr(en, '_atomic_write_json', track_write)
+
+    # Simulate ten polling cycles with unchanged lightning data.
+    for cycle in range(1, 11):
+        later = now + timedelta(seconds=30 * cycle)
+
+        assert en._save_lightning_observation(
+            readings, later
+        ) is True
+
+    # No additional disk writes should have occurred.
+    assert len(write_calls) == 0
+
+    # The original in-memory history must remain unchanged.
+    assert en._S['lightning_history'] is original_history
+    assert en._S['lightning_history'] == original_contents
+
+    # Verify the persistent file remains unchanged.
+    path = en._lightning_history_path(True)
+
+    assert en._read_lightning_history(path) == original_contents
+    assert en._S['persist_ok'] is True
+
+def test_save_lightning_observation_write_failure(tmp_path, monkeypatch):
+    reset()
+
+    monkeypatch.setitem(en._S, 'persist_dir', str(tmp_path))
+    monkeypatch.setitem(en._S, 'simulate', True)
+    monkeypatch.setitem(en._S, 'host', '')
+
+    assert en._initialize_lightning_history(True, '') is True
+
+    now = datetime(2026, 12, 13, 12, 0, 0, tzinfo=timezone.utc)
+    first_stamp = (now - timedelta(hours=2)).timestamp()
+    second_stamp = (now - timedelta(minutes=30)).timestamp()
+
+    readings = {
+        'has_wh57': True,
+        'strike_count': 1,
+        'strike_dist': (12.5, 'km'),
+        'strike_ts': first_stamp,
+    }
+
+    # Successfully save the first strike.
+    assert en._save_lightning_observation(readings, now) is True
+
+    original_history = en._S['lightning_history']
+    original_contents = original_history.copy()
+
+    path = en._lightning_history_path(True)
+
+    assert en._read_lightning_history(path) == original_contents
+
+    # Simulate a disk write failure.
+    write_calls = []
+
+    def fail_write(path, data):
+        write_calls.append((path, data))
+        return False
+
+    monkeypatch.setattr(en, '_atomic_write_json', fail_write)
+
+    # Receive a newer lightning strike.
+    readings.update({
+        'strike_count': 2,
+        'strike_dist': (5.0, 'km'),
+        'strike_ts': second_stamp,
+    })
+
+    assert en._save_lightning_observation(readings, now) is False
+
+    # Verify that a write was attempted.
+    assert len(write_calls) == 1
+    assert write_calls[0][1]['last_strike_ts'] == second_stamp
+
+    # Previously committed history must remain intact.
+    assert en._S['lightning_history'] is original_history
+    assert en._S['lightning_history'] == original_contents
+
+    # Persistent history must also remain intact.
+    assert en._read_lightning_history(path) == original_contents
+
+    # Persistence must now be flagged as unavailable.
+    assert en._S['persist_ok'] is False
+
+def test_save_lightning_observation_recovery(tmp_path, monkeypatch):
+    reset()
+
+    monkeypatch.setitem(en._S, 'persist_dir', str(tmp_path))
+    monkeypatch.setitem(en._S, 'simulate', True)
+    monkeypatch.setitem(en._S, 'host', '')
+
+    assert en._initialize_lightning_history(True, '') is True
+
+    now = datetime(2026, 12, 13, 12, 0, 0, tzinfo=timezone.utc)
+    first_stamp = (now - timedelta(hours=2)).timestamp()
+    second_stamp = (now - timedelta(minutes=30)).timestamp()
+
+    readings = {
+        'has_wh57': True,
+        'strike_count': 1,
+        'strike_dist': (12.5, 'km'),
+        'strike_ts': first_stamp,
+    }
+
+    # Successfully save the first strike.
+    assert en._save_lightning_observation(readings, now) is True
+
+    original_contents = en._S['lightning_history'].copy()
+    original_write = en._atomic_write_json
+
+    # Simulate a temporary storage failure.
+    monkeypatch.setattr(
+        en, '_atomic_write_json', lambda path, data: False
+    )
+
+    readings.update({
+        'strike_count': 2,
+        'strike_dist': (5.0, 'km'),
+        'strike_ts': second_stamp,
+    })
+
+    assert en._save_lightning_observation(readings, now) is False
+    assert en._S['persist_ok'] is False
+
+    # Restore normal disk write capability.
+    monkeypatch.setattr(
+        en, '_atomic_write_json', original_write
+    )
+
+    # Reinitialize persistence from the saved file.
+    assert en._initialize_lightning_history(True, '') is True
+    assert en._S['persist_ok'] is True
+    assert en._S['lightning_history']['last_strike_ts'] == second_stamp
+    assert en._S['pending_strike'] is None
+
+    # Retry the newer lightning observation.
+    later = now + timedelta(seconds=30)
+
+    assert en._save_lightning_observation(
+        readings, later
+    ) is True
+
+    history = en._S['lightning_history']
+
+    assert history['last_strike_ts'] == second_stamp
+    assert history['last_strike_count'] == 2
+    assert history['last_strike_distance'] == 5.0
+    assert history['last_strike_distance_uom'] == 83
+
+    # Verify disk and memory are synchronized.
+    path = en._lightning_history_path(True)
+
+    assert en._read_lightning_history(path) == history
+    assert en._S['persist_ok'] is True
+
+    # Recovery must not automatically restore monitoring validity.
+    assert history['last_successful_monitor_ts'] is None
+    assert history['continuous_monitoring_since_ts'] is None
+
+def test_save_rejected_lightning_observation(tmp_path, monkeypatch):
+    reset()
+
+    monkeypatch.setitem(en._S, 'persist_dir', str(tmp_path))
+    monkeypatch.setitem(en._S, 'simulate', True)
+    monkeypatch.setitem(en._S, 'host', '')
+
+    assert en._initialize_lightning_history(True, '') is True
+
+    now = datetime(2026, 12, 13, 12, 0, 0, tzinfo=timezone.utc)
+    stamp = (now - timedelta(minutes=30)).timestamp()
+
+    readings = {
+        'has_wh57': True,
+        'strike_count': 3,
+        'strike_dist': (12.5, 'km'),
+        'strike_ts': stamp,
+    }
+
+    # Establish committed lightning history.
+    assert en._save_lightning_observation(readings, now) is True
+
+    original_history = en._S['lightning_history']
+    original_contents = original_history.copy()
+
+    # Track subsequent disk write attempts.
+    write_calls = []
+
+    def track_write(path, data):
+        write_calls.append((path, data))
+        return True
+
+    monkeypatch.setattr(en, '_atomic_write_json', track_write)
+
+    invalid_cases = [
+        {'has_wh57': False},
+        {'strike_count': None},
+        {'strike_count': -1},
+        {'strike_count': 4},
+        {'strike_ts': None},
+        {'strike_ts': stamp - 3600},
+        {'strike_ts': now.timestamp() + 60},
+    ]
+
+    for changes in invalid_cases:
+        invalid_readings = readings.copy()
+        invalid_readings.update(changes)
+
+        assert en._save_lightning_observation(
+            invalid_readings, now
+        ) is False, changes
+
+        assert en._S['lightning_history'] is original_history
+        assert en._S['lightning_history'] == original_contents
+        assert en._S['persist_ok'] is True
+
+    # Rejected observations must not cause disk writes.
+    assert len(write_calls) == 0
+
+    path = en._lightning_history_path(True)
+
+    assert en._read_lightning_history(path) == original_contents
+
+def test_refresh_saves_lightning_observation(tmp_path, monkeypatch):
+    reset()
+
+    poly = FakePoly()
+
+    monkeypatch.setitem(en._S, 'persist_dir', str(tmp_path))
+    monkeypatch.setitem(en._S, 'simulate', True)
+    monkeypatch.setitem(en._S, 'host', '')
+    monkeypatch.setitem(en._S, 'started', True)
+
+    # Perform the initial polling cycle.
+    en.refresh(poly, 'controller')
+
+    assert en._S['persist_ok'] is True
+
+    history = en._S['lightning_history']
+
+    assert history['last_strike_count'] == 0
+    assert history['last_strike_ts'] is None
+
+    # Inject a simulated lightning strike.
+    now = datetime.now(timezone.utc)
+
+    assert en.inject_sim_strike(now) is True
+
+    # Perform another normal polling cycle.
+    en.refresh(poly, 'controller')
+
+    history = en._S['lightning_history']
+
+    # Verify the strike was automatically recorded.
+    assert history['last_strike_count'] == 1
+    assert history['last_strike_ts'] == int(now.timestamp())
+    assert history['last_strike_distance'] == 5.0
+    assert history['last_strike_distance_uom'] == 83
+
+    # Verify the persistent file matches memory.
+    path = en._lightning_history_path(True)
+
+    assert en._read_lightning_history(path) == history
+    assert en._S['persist_ok'] is True
+
+    # Verify that the sensor nodes were created.
+    assert 'ws90' in en._S['nodes']
+    assert 'wh57' in en._S['nodes']
+
+    # Simulation must not create live history.
+    assert not (tmp_path / en.PERSIST_LIVE_FILE).exists()
+
+    # Persistence alone must not establish monitoring continuity.
+    assert history['last_successful_monitor_ts'] is None
+    assert history['continuous_monitoring_since_ts'] is None
+
+def test_refresh_lightning_persistence_failure(tmp_path, monkeypatch):
+    reset()
+
+    poly = FakePoly()
+
+    monkeypatch.setitem(en._S, 'persist_dir', str(tmp_path))
+    monkeypatch.setitem(en._S, 'simulate', True)
+    monkeypatch.setitem(en._S, 'host', '')
+    monkeypatch.setitem(en._S, 'started', True)
+
+    # Initialize persistence and create sensor nodes.
+    en.refresh(poly, 'controller')
+
+    assert en._S['persist_ok'] is True
+
+    original_history = en._S['lightning_history']
+    original_contents = original_history.copy()
+
+    wh57 = en._S['nodes']['wh57']
+
+    # Simulate a disk write failure.
+    monkeypatch.setattr(
+        en, '_atomic_write_json', lambda path, data: False
+    )
+
+    # Inject a new lightning strike.
+    now = datetime.now(timezone.utc)
+
+    assert en.inject_sim_strike(now) is True
+
+    # Perform a normal polling cycle.
+    en.refresh(poly, 'controller')
+
+    # Verify persistence failure was detected.
+    assert en._S['persist_ok'] is False
+    assert en.PERSIST_NOTICE_KEY in poly.Notices
+
+    # Previously committed history must remain intact.
+    assert en._S['lightning_history'] is original_history
+    assert en._S['lightning_history'] == original_contents
+
+    path = en._lightning_history_path(True)
+
+    assert en._read_lightning_history(path) == original_contents
+
+    # Verify lightning drivers were still updated.
+    drivers = {
+        driver['driver']: driver['value']
+        for driver in wh57.drivers
+    }
+
+    assert drivers['ST'] == 1
+    assert drivers['PULSCNT'] == 1
+    assert drivers['DISTANC'] == 5.0
+    assert drivers['DUR'] == 0.0
+
+    # Monitoring status must remain invalid.
+    assert drivers['ERR'] == 1
+
+def test_refresh_lightning_persistence_recovery(tmp_path, monkeypatch):
+    reset()
+
+    poly = FakePoly()
+
+    monkeypatch.setitem(en._S, 'persist_dir', str(tmp_path))
+    monkeypatch.setitem(en._S, 'simulate', True)
+    monkeypatch.setitem(en._S, 'host', '')
+    monkeypatch.setitem(en._S, 'started', True)
+
+    # Initialize persistence and create sensor nodes.
+    en.refresh(poly, 'controller')
+
+    assert en._S['persist_ok'] is True
+
+    original_write = en._atomic_write_json
+
+    # Simulate a temporary disk write failure.
+    monkeypatch.setattr(
+        en, '_atomic_write_json', lambda path, data: False
+    )
+
+    # Inject a lightning strike.
+    now = datetime.now(timezone.utc)
+
+    assert en.inject_sim_strike(now) is True
+
+    en.refresh(poly, 'controller')
+
+    # Confirm the persistence failure.
+    assert en._S['persist_ok'] is False
+    assert en.PERSIST_NOTICE_KEY in poly.Notices
+    assert en._S['lightning_history']['last_strike_count'] == 0
+
+    # Restore normal disk write capability.
+    monkeypatch.setattr(
+        en, '_atomic_write_json', original_write
+    )
+
+    # Allow the next polling cycle to recover automatically.
+    en.refresh(poly, 'controller')
+
+    assert en._S['persist_ok'] is True
+    assert en.PERSIST_NOTICE_KEY not in poly.Notices
+
+    history = en._S['lightning_history']
+
+    # Verify the previously unsaved strike was recovered.
+    assert history['last_strike_count'] == 1
+    assert history['last_strike_ts'] == int(now.timestamp())
+    assert history['last_strike_distance'] == 5.0
+    assert history['last_strike_distance_uom'] == 83
+
+    # Verify disk and memory are synchronized.
+    path = en._lightning_history_path(True)
+
+    assert en._read_lightning_history(path) == history
+
+    # Verify the lightning node remains operational.
+    wh57 = en._S['nodes']['wh57']
+
+    drivers = {
+        driver['driver']: driver['value']
+        for driver in wh57.drivers
+    }
+
+    assert drivers['ST'] == 1
+    assert drivers['PULSCNT'] == 1
+    assert drivers['DISTANC'] == 5.0
+    assert drivers['ERR'] == 1
+
+    # Recovery must not establish monitoring continuity.
+    assert history['last_successful_monitor_ts'] is None
+    assert history['continuous_monitoring_since_ts'] is None
+
+def test_refresh_invalidates_monitoring_on_write_failure(
+    tmp_path, monkeypatch
+):
+    reset()
+
+    poly = FakePoly()
+
+    monkeypatch.setitem(en._S, 'persist_dir', str(tmp_path))
+    monkeypatch.setitem(en._S, 'simulate', True)
+    monkeypatch.setitem(en._S, 'host', '')
+    monkeypatch.setitem(en._S, 'started', True)
+
+    # Initialize persistence and sensor nodes.
+    en.refresh(poly, 'controller')
+
+    assert en._S['persist_ok'] is True
+
+    wh57 = en._S['nodes']['wh57']
+
+    # Simulate a previously valid monitoring state.
+    wh57.setDriver('ERR', 0)
+    wh57.setDriver('TIME', 8.50)
+
+    # Establish internal monitoring continuity.
+    now = datetime.now(timezone.utc).timestamp()
+
+    history = en._S['lightning_history']
+
+    history['last_successful_monitor_ts'] = now - 30
+    history['continuous_monitoring_since_ts'] = now - 30600
+
+    previous_monitor_ts = history['last_successful_monitor_ts']
+
+    drivers = {
+        driver['driver']: driver['value']
+        for driver in wh57.drivers
+    }
+
+    assert drivers['ERR'] == 0
+    assert drivers['TIME'] == 8.50
+
+    # Simulate a persistence write failure.
+    monkeypatch.setattr(
+        en, '_atomic_write_json', lambda path, data: False
+    )
+
+    # Inject a new lightning strike.
+    assert en.inject_sim_strike(
+        datetime.now(timezone.utc)
+    ) is True
+
+    en.refresh(poly, 'controller')
+
+    drivers = {
+        driver['driver']: driver['value']
+        for driver in wh57.drivers
+    }
+
+    assert en._S['persist_ok'] is False
+    assert en.PERSIST_NOTICE_KEY in poly.Notices
+
+    # Lightning information must still reach the node.
+    assert drivers['ST'] == 1
+    assert drivers['PULSCNT'] == 1
+
+    # Previously valid monitoring must become invalid.
+    assert drivers['ERR'] == 1
+
+    # Continuous monitoring hours must reset.
+    assert drivers['TIME'] == 0
+
+    # Verify internal monitoring continuity is reset.
+    history = en._S['lightning_history']
+
+    assert history['continuous_monitoring_since_ts'] is None
+
+    # Preserve the last successful monitoring timestamp.
+    assert history['last_successful_monitor_ts'] == previous_monitor_ts
+
+def test_refresh_invalidates_monitoring_on_rejected_observation(
+    tmp_path, monkeypatch
+):
+    reset()
+
+    poly = FakePoly()
+
+    monkeypatch.setitem(en._S, 'persist_dir', str(tmp_path))
+    monkeypatch.setitem(en._S, 'simulate', True)
+    monkeypatch.setitem(en._S, 'host', '')
+    monkeypatch.setitem(en._S, 'started', True)
+
+    # Initialize persistence and sensor nodes.
+    en.refresh(poly, 'controller')
+
+    # Establish a recorded lightning strike.
+    assert en.inject_sim_strike(
+        datetime.now(timezone.utc)
+    ) is True
+
+    en.refresh(poly, 'controller')
+
+    original_history = en._S['lightning_history']
+    original_contents = original_history.copy()
+
+    wh57 = en._S['nodes']['wh57']
+
+    # Simulate previously valid monitoring.
+    wh57.setDriver('ERR', 0)
+    wh57.setDriver('TIME', 8.50)
+
+    now = datetime.now(timezone.utc).timestamp()
+    original_history['last_successful_monitor_ts'] = now - 30
+    original_history['continuous_monitoring_since_ts'] = now - 30600
+    expected_history = original_history.copy()
+    expected_history['continuous_monitoring_since_ts'] = None
+
+    # Increase the simulated strike count without
+    # changing the last strike timestamp.
+    en._S['sim_strike']['count'] += 1
+
+    en.refresh(poly, 'controller')
+
+    drivers = {
+        driver['driver']: driver['value']
+        for driver in wh57.drivers
+    }
+
+    # Persistence remains operational.
+    assert en._S['persist_ok'] is True
+    assert en.PERSIST_NOTICE_KEY not in poly.Notices
+
+    # In-memory continuity resets; strike history is preserved.
+    assert en._S['lightning_history'] is original_history
+    assert en._S['lightning_history'] == expected_history
+
+    path = en._lightning_history_path(True)
+
+    assert en._read_lightning_history(path) == original_contents
+
+    # The sensor remains online.
+    assert drivers['ST'] == 1
+
+    # The increased count is still reported.
+    assert drivers['PULSCNT'] == 2
+
+    # Monitoring must become invalid.
+    assert drivers['ERR'] == 1
+    assert drivers['TIME'] == 0
+
+def test_refresh_lightning_persistence_exception(
+    tmp_path, monkeypatch
+):
+    reset()
+
+    poly = FakePoly()
+
+    monkeypatch.setitem(en._S, 'persist_dir', str(tmp_path))
+    monkeypatch.setitem(en._S, 'simulate', True)
+    monkeypatch.setitem(en._S, 'host', '')
+    monkeypatch.setitem(en._S, 'started', True)
+
+    # Initialize persistence and sensor nodes.
+    en.refresh(poly, 'controller')
+
+    assert en._S['persist_ok'] is True
+
+    original_history = en._S['lightning_history']
+    original_contents = original_history.copy()
+
+    wh57 = en._S['nodes']['wh57']
+
+    # Simulate previously valid monitoring.
+    wh57.setDriver('ERR', 0)
+
+    # Simulate an unexpected persistence exception.
+    def raise_persistence_error(*args, **kwargs):
+        raise RuntimeError('Simulated persistence exception')
+
+    monkeypatch.setattr(
+        en,
+        '_save_lightning_observation',
+        raise_persistence_error
+    )
+
+    # Inject a new lightning strike.
+    assert en.inject_sim_strike(
+        datetime.now(timezone.utc)
+    ) is True
+
+    # Refresh must continue despite the exception.
+    en.refresh(poly, 'controller')
+
+    # Verify persistence failure was detected.
+    assert en._S['persist_ok'] is False
+    assert en.PERSIST_NOTICE_KEY in poly.Notices
+
+    # Previously committed history must remain intact.
+    assert en._S['lightning_history'] is original_history
+    assert en._S['lightning_history'] == original_contents
+
+    path = en._lightning_history_path(True)
+
+    assert en._read_lightning_history(path) == original_contents
+
+    # Verify lightning drivers were still updated.
+    drivers = {
+        driver['driver']: driver['value']
+        for driver in wh57.drivers
+    }
+
+    assert drivers['ST'] == 1
+    assert drivers['PULSCNT'] == 1
+    assert drivers['DISTANC'] == 5.0
+    assert drivers['DUR'] == 0.0
+    assert drivers['ERR'] == 1
+
+    # Verify the refresh lock was released.
+    assert not en._S['refresh_lock'].locked()
+
+def test_refresh_lightning_initialization_exception(
+    tmp_path, monkeypatch
+):
+    reset()
+
+    poly = FakePoly()
+
+    monkeypatch.setitem(en._S, 'persist_dir', str(tmp_path))
+    monkeypatch.setitem(en._S, 'simulate', True)
+    monkeypatch.setitem(en._S, 'host', '')
+    monkeypatch.setitem(en._S, 'started', True)
+
+    # Simulate an unexpected initialization exception.
+    def raise_initialization_error(*args, **kwargs):
+        raise RuntimeError('Simulated initialization exception')
+
+    monkeypatch.setattr(
+        en,
+        '_initialize_lightning_history',
+        raise_initialization_error
+    )
+
+    # Inject a lightning strike before the first refresh.
+    assert en.inject_sim_strike(
+        datetime.now(timezone.utc)
+    ) is True
+
+    # Refresh must continue despite the exception.
+    en.refresh(poly, 'controller')
+
+    # Verify persistence remains unavailable.
+    assert en._S['persist_ok'] is False
+    assert en._S['lightning_history'] is None
+    assert en.PERSIST_NOTICE_KEY in poly.Notices
+
+    # Verify sensor nodes were discovered.
+    assert 'gw' in en._S['nodes']
+    assert 'ws90' in en._S['nodes']
+    assert 'wh57' in en._S['nodes']
+
+    # Verify lightning information was reported.
+    wh57 = en._S['nodes']['wh57']
+
+    drivers = {
+        driver['driver']: driver['value']
+        for driver in wh57.drivers
+    }
+
+    assert drivers['ST'] == 1
+    assert drivers['PULSCNT'] == 1
+    assert drivers['DISTANC'] == 5.0
+    assert drivers['DUR'] == 0.0
+    assert drivers['ERR'] == 1
+
+    # Verify no persistence file was created.
+    path = en._lightning_history_path(True)
+
+    assert en._read_lightning_history(path) is None
+
+    # Verify the refresh lock was released.
+    assert not en._S['refresh_lock'].locked()
+
+def test_refresh_unexpected_failure_recovery(
+    tmp_path, monkeypatch
+):
+    reset()
+
+    poly = FakePoly()
+
+    monkeypatch.setitem(en._S, 'persist_dir', str(tmp_path))
+    monkeypatch.setitem(en._S, 'simulate', True)
+    monkeypatch.setitem(en._S, 'host', '')
+    monkeypatch.setitem(en._S, 'started', True)
+
+    # Initialize persistence and sensor nodes.
+    en.refresh(poly, 'controller')
+
+    # Establish a recorded lightning strike.
+    assert en.inject_sim_strike(
+        datetime.now(timezone.utc)
+    ) is True
+
+    en.refresh(poly, 'controller')
+
+    original_normalize = en.normalize
+
+    wh57 = en._S['nodes']['wh57']
+
+    # Simulate previously valid monitoring.
+    wh57.setDriver('ERR', 0)
+    wh57.setDriver('TIME', 8.50)
+
+    now = datetime.now(timezone.utc).timestamp()
+    history = en._S['lightning_history']
+    history['last_successful_monitor_ts'] = now - 30
+    history['continuous_monitoring_since_ts'] = now - 30600
+    expected_history = history.copy()
+    expected_history['continuous_monitoring_since_ts'] = None
+
+    # Simulate an unexpected normalization exception.
+    def raise_normalization_error(*args, **kwargs):
+        raise RuntimeError('Simulated normalization exception')
+
+    monkeypatch.setattr(
+        en, 'normalize', raise_normalization_error
+    )
+
+    en.refresh(poly, 'controller')
+
+    # Verify all nodes were marked offline.
+    for node in en._S['nodes'].values():
+        drivers = {
+            driver['driver']: driver['value']
+            for driver in node.drivers
+        }
+
+        assert drivers['ST'] == 0
+
+    # Verify lightning monitoring was invalidated.
+    drivers = {
+        driver['driver']: driver['value']
+        for driver in wh57.drivers
+    }
+
+    assert drivers['ERR'] == 1
+    assert drivers['TIME'] == 0
+    assert drivers['PULSCNT'] == 1
+
+    # Verify persistence was not damaged.
+    assert en._S['persist_ok'] is True
+    assert en._S['lightning_history'] == expected_history
+
+    # Verify the refresh lock was released.
+    assert not en._S['refresh_lock'].locked()
+
+    # Restore normal data normalization.
+    monkeypatch.setattr(
+        en, 'normalize', original_normalize
+    )
+
+    # Verify automatic recovery.
+    en.refresh(poly, 'controller')
+
+    for node in en._S['nodes'].values():
+        drivers = {
+            driver['driver']: driver['value']
+            for driver in node.drivers
+        }
+
+        assert drivers['ST'] == 1
+
+    # Monitoring must remain invalid after recovery.
+    drivers = {
+        driver['driver']: driver['value']
+        for driver in wh57.drivers
+    }
+
+    assert drivers['ERR'] == 1
+    assert drivers['TIME'] == 0
+    assert drivers['PULSCNT'] == 1
+
+    assert en._S['persist_ok'] is True
+    assert en._S['lightning_history'] == expected_history
+    assert not en._S['refresh_lock'].locked()
+
+def test_refresh_wh57_update_failure_recovery(
+    tmp_path, monkeypatch
+):
+    reset()
+
+    poly = FakePoly()
+
+    monkeypatch.setitem(en._S, 'persist_dir', str(tmp_path))
+    monkeypatch.setitem(en._S, 'simulate', True)
+    monkeypatch.setitem(en._S, 'host', '')
+    monkeypatch.setitem(en._S, 'started', True)
+
+    # Initialize persistence and sensor nodes.
+    en.refresh(poly, 'controller')
+
+    # Establish a recorded lightning strike.
+    assert en.inject_sim_strike(
+        datetime.now(timezone.utc)
+    ) is True
+
+    en.refresh(poly, 'controller')
+
+    wh57 = en._S['nodes']['wh57']
+    original_update = wh57.update
+
+    # Establish internal monitoring continuity.
+    now = datetime.now(timezone.utc).timestamp()
+
+    history = en._S['lightning_history']
+    history['last_successful_monitor_ts'] = now - 30
+    history['continuous_monitoring_since_ts'] = now - 30600
+
+    original_history = history.copy()
+
+    # Expected history following a monitoring interruption.
+    expected_history = original_history.copy()
+    expected_history['continuous_monitoring_since_ts'] = None
+
+    # Simulate previously valid continuous monitoring.
+    wh57.setDriver('ERR', 0)
+    wh57.setDriver('TIME', 8.50)
+
+    # Simulate an unexpected WH57 update exception.
+    def raise_update_error(*args, **kwargs):
+        raise RuntimeError('Simulated WH57 update exception')
+
+    monkeypatch.setattr(
+        wh57, 'update', raise_update_error
+    )
+
+    en.refresh(poly, 'controller')
+
+    # Verify the WH57 was marked offline and invalid.
+    drivers = {
+        driver['driver']: driver['value']
+        for driver in wh57.drivers
+    }
+
+    assert drivers['ST'] == 0
+    assert drivers['ERR'] == 1
+    assert drivers['TIME'] == 0
+    assert drivers['PULSCNT'] == 1
+
+    # Verify other nodes remain online.
+    for role in ('gw', 'ws90'):
+        node = en._S['nodes'][role]
+
+        drivers = {
+            driver['driver']: driver['value']
+            for driver in node.drivers
+        }
+
+        assert drivers['ST'] == 1
+
+    # Verify persistence remains operational.
+    assert en._S['persist_ok'] is True
+    assert en._S['lightning_history'] == expected_history
+    assert en.PERSIST_NOTICE_KEY not in poly.Notices
+
+    # Verify the refresh lock was released.
+    assert not en._S['refresh_lock'].locked()
+
+    # Restore normal WH57 update capability.
+    monkeypatch.setattr(
+        wh57, 'update', original_update
+    )
+
+    en.refresh(poly, 'controller')
+
+    # Verify all nodes recover or remain online.
+    for node in en._S['nodes'].values():
+        drivers = {
+            driver['driver']: driver['value']
+            for driver in node.drivers
+        }
+
+        assert drivers['ST'] == 1
+
+    # Monitoring must remain invalid after recovery.
+    drivers = {
+        driver['driver']: driver['value']
+        for driver in wh57.drivers
+    }
+
+    assert drivers['ERR'] == 1
+    assert drivers['TIME'] == 0
+    assert drivers['PULSCNT'] == 1
+
+    assert en._S['persist_ok'] is True
+    assert en._S['lightning_history'] == expected_history
+    assert not en._S['refresh_lock'].locked()
+
+def test_wh57_overrides_restored_monitoring_status(
+    tmp_path, monkeypatch
+):
+    reset()
+
+    poly = FakePoly()
+
+    monkeypatch.setitem(en._S, 'persist_dir', str(tmp_path))
+    monkeypatch.setitem(en._S, 'simulate', True)
+    monkeypatch.setitem(en._S, 'host', '')
+    monkeypatch.setitem(en._S, 'started', True)
+
+    # Simulate previously saved Polyglot driver values.
+    def restored_drivers(address):
+        if address == 'wh57':
+            return [
+                {'driver': 'ERR', 'value': 0, 'uom': 25},
+                {'driver': 'TIME', 'value': 24.50, 'uom': 20}
+            ]
+
+        return []
+
+    monkeypatch.setattr(
+        poly, 'db_getNodeDrivers', restored_drivers
+    )
+
+    registration_status = []
+    original_add_node = poly.addNode
+
+    # Capture monitoring status at node registration.
+    def capture_add_node(node):
+        if node.address == 'wh57':
+            drivers = {
+                driver['driver']: driver['value']
+                for driver in node.drivers
+            }
+
+            registration_status.append((drivers['ERR'], drivers['TIME']))
+
+        original_add_node(node)
+
+    monkeypatch.setattr(
+        poly, 'addNode', capture_add_node
+    )
+
+    # Inject a valid strike before node creation.
+    assert en.inject_sim_strike(
+        datetime.now(timezone.utc)
+    ) is True
+
+    en.refresh(poly, 'controller')
+
+    # Verify monitoring was invalid before registration.
+    assert registration_status == [(1, 0)]
+
+    wh57 = en._S['nodes']['wh57']
+
+    drivers = {
+        driver['driver']: driver['value']
+        for driver in wh57.drivers
+    }
+
+    # Verify normal sensor operation.
+    assert drivers['ST'] == 1
+    assert drivers['PULSCNT'] == 1
+    assert drivers['ERR'] == 1
+    assert drivers['TIME'] == 0
+
+    # Verify Invalid was explicitly reported to Polyglot.
+    monitoring_reports = [
+        driver
+        for message, topic in poly.messages
+        if topic == 'status'
+        for driver in message.get('set', [])
+        if driver.get('address') == 'wh57'
+        and driver.get('driver') in ('ERR', 'TIME')
+    ]
+
+    for name, expected in (('ERR', 1), ('TIME', 0)):
+        reports = [d for d in monitoring_reports if d['driver'] == name]
+        assert reports, name
+        assert all(float(d['value']) == expected for d in reports)
+
+    assert en._S['persist_ok'] is True
+
+def test_mark_offline_resets_continuous_monitoring(
+    tmp_path, monkeypatch
+):
+    reset()
+
+    poly = FakePoly()
+
+    monkeypatch.setitem(en._S, 'persist_dir', str(tmp_path))
+    monkeypatch.setitem(en._S, 'simulate', True)
+    monkeypatch.setitem(en._S, 'host', '')
+    monkeypatch.setitem(en._S, 'started', True)
+
+    # Establish a lightning observation.
+    assert en.inject_sim_strike(
+        datetime.now(timezone.utc)
+    ) is True
+
+    en.refresh(poly, 'controller')
+
+    wh57 = en._S['nodes']['wh57']
+
+    # Establish previously successful continuous monitoring.
+    now = datetime.now(timezone.utc).timestamp()
+
+    history = en._S['lightning_history']
+
+    history['last_successful_monitor_ts'] = now - 30
+    history['continuous_monitoring_since_ts'] = now - 30600
+
+    # Preserve expected history following interruption.
+    expected_history = history.copy()
+    expected_history['continuous_monitoring_since_ts'] = None
+
+    # Simulate previously valid continuous monitoring.
+    wh57.setDriver('ERR', 0)
+    wh57.setDriver('TIME', 8.50)
+
+    before = {
+        driver['driver']: driver['value']
+        for driver in wh57.drivers
+    }
+
+    assert before['ST'] == 1
+    assert before['ERR'] == 0
+    assert before['TIME'] == 8.50
+
+    # Simulate a monitoring interruption.
+    en.mark_offline()
+
+    after = {
+        driver['driver']: driver['value']
+        for driver in wh57.drivers
+    }
+
+    # Verify monitoring is invalidated.
+    assert after['ST'] == 0
+    assert after['ERR'] == 1
+    assert after['TIME'] == 0
+
+    # Verify historical lightning information is preserved.
+    assert after['DUR'] == before['DUR']
+    assert after['PULSCNT'] == before['PULSCNT']
+    assert after['DISTANC'] == before['DISTANC']
+    # Verify internal monitoring continuity is reset.
+    assert en._S['lightning_history'] == expected_history
+
+def test_reset_monitoring_continuity_preserves_history():
+    reset()
+
+    now = datetime.now(timezone.utc).timestamp()
+
+    history = en._new_lightning_history()
+
+    history.update({
+        'last_strike_ts': now - 43200,
+        'last_strike_distance': 5,
+        'last_strike_distance_uom': 83,
+        'last_strike_count': 3,
+        'last_successful_monitor_ts': now - 30,
+        'continuous_monitoring_since_ts': now - 28800,
+    })
+
+    en._S['lightning_history'] = history
+
+    # Preserve a copy of the original history.
+    expected = history.copy()
+
+    # Only the continuity timestamp should change.
+    expected['continuous_monitoring_since_ts'] = None
+
+    en._reset_monitoring_continuity()
+
+    assert en._S['lightning_history'] == expected
+
+    # Repeated resets must not change anything else.
+    en._reset_monitoring_continuity()
+
+    assert en._S['lightning_history'] == expected
+
+    # Resetting without initialized history must be safe.
+    en._S['lightning_history'] = None
+
+    en._reset_monitoring_continuity()
+
+    assert en._S['lightning_history'] is None
+
+
+def test_dirty_continuity_is_flushed(tmp_path, monkeypatch):
+    reset()
+    monkeypatch.setitem(en._S, 'persist_dir', str(tmp_path))
+    assert en._initialize_lightning_history(True, '')
+    history = en._S['lightning_history']
+    now = datetime.now(timezone.utc).timestamp()
+    history.update(last_successful_monitor_ts=now-1,
+                   continuous_monitoring_since_ts=now-60)
+    assert en._atomic_write_json(en._lightning_history_path(True), history)
+    en._reset_monitoring_continuity()
+    assert en._S['history_dirty']
+    assert en._save_lightning_observation(en.normalize(en.sim_livedata()))
+    assert not en._S['history_dirty']
+    assert en._read_lightning_history(en._lightning_history_path(True)) == en._S['lightning_history']
+
+
+def test_simulator_restores_strike(tmp_path, monkeypatch):
+    reset()
+    monkeypatch.setitem(en._S, 'persist_dir', str(tmp_path))
+    assert en._initialize_lightning_history(True, '')
+    assert en.inject_sim_strike()
+    assert en._save_lightning_observation(en.normalize(en.sim_livedata()))
+    before = en.normalize(en.sim_livedata())
+    reset()
+    monkeypatch.setitem(en._S, 'persist_dir', str(tmp_path))
+    assert en._initialize_lightning_history(True, '')
+    assert en.normalize(en.sim_livedata()) == before
+
+
+def test_malformed_zero_count_timestamp_is_not_no_strike():
+    for stamp in (None, True, 'bad', 'NaN'):
+        readings = en.normalize({'lightning': [{'count': 0, 'timestamp': stamp}]})
+        assert not en._record_lightning_observation(en._new_lightning_history(), readings)
+    readings = en.normalize({'lightning': [{'count': 0, 'timestamp': '--'}]})
+    assert en._record_lightning_observation(en._new_lightning_history(), readings)
+
+
+def test_noniterable_weather_and_oversized_numbers():
+    assert not en.normalize({'common_list': 42})['has_ws90']
+    assert en._num(10**400) is None
+
+
+def test_rejected_older_strike_does_not_inflate_duration(tmp_path, monkeypatch):
+    reset()
+    monkeypatch.setitem(en._S, 'persist_dir', str(tmp_path))
+    monkeypatch.setitem(en._S, 'started', True)
+    poly = FakePoly()
+    assert en.inject_sim_strike(datetime.now(timezone.utc)-timedelta(minutes=30))
+    en.refresh(poly, 'ctl')
+    en._S['sim_strike']['ts'] -= 8*3600
+    en.refresh(poly, 'ctl')
+    drivers = {d['driver']: d['value'] for d in en._S['nodes']['wh57'].drivers}
+    assert drivers['DUR'] == 0.5
+    assert drivers['ERR'] == 1
+
+
+def test_pending_evidence_survives_unavailable_initial_history(tmp_path, monkeypatch):
+    reset()
+    monkeypatch.setitem(en._S, 'persist_dir', str(tmp_path))
+    path = tmp_path / en.PERSIST_SIM_FILE
+    path.write_text('broken', encoding='utf-8')
+    assert not en._initialize_lightning_history(True, '')
+    assert en.inject_sim_strike()
+    readings = en.normalize(en.sim_livedata())
+    assert not en._save_lightning_observation(readings)
+    assert en._S['pending_strike']['last_strike_ts'] == readings['strike_ts']
+    assert path.read_text(encoding='utf-8') == 'broken'
+    path.unlink()
+    assert en._initialize_lightning_history(True, '')
+    assert en._S['lightning_history']['last_strike_ts'] == readings['strike_ts']
+
+
+def test_pending_evidence_survives_write_exception(tmp_path, monkeypatch):
+    reset()
+    monkeypatch.setitem(en._S, 'persist_dir', str(tmp_path))
+    assert en._initialize_lightning_history(True, '')
+    assert en.inject_sim_strike()
+    readings = en.normalize(en.sim_livedata())
+    def fail(*args):
+        raise RuntimeError('write exception')
+    with monkeypatch.context() as m:
+        m.setattr(en, '_atomic_write_json', fail)
+        with pytest.raises(RuntimeError):
+            en._save_lightning_observation(readings)
+    assert not en._S['persist_ok']
+    assert en._S['pending_strike']['last_strike_ts'] == readings['strike_ts']
+    assert en._initialize_lightning_history(True, '')
+    assert en._S['lightning_history']['last_strike_ts'] == readings['strike_ts']
+
+
+def test_exact_count_validation():
+    for value in ('1.00000000000000001', '9007199254740993', '1e1000000', True):
+        assert en._parse_count(value) is None
+    assert en._parse_count('5.0') == 5
+    assert en._parse_count('9007199254740991') == 9007199254740991
+
+
+def test_invalid_simulation_setting_disables_polling():
+    reset()
+    poly = FakePoly()
+    en.configure(poly, 'ctl', {'simulation': 'typo', 'gateway_host': '192.168.1.5'})
+    assert not en.is_simulating()
+    assert not en._S['host']
+    assert en.CONFIG_NOTICE_KEY in poly.Notices
+
+
+def test_offline_attempts_all_drivers_after_reporting_exception():
+    reset()
+    node = FakeNode(en.EcowittWH57)
+    en._S['nodes']['wh57'] = node
+    original = node.setDriver
+    def fail_err(driver, value, **kwargs):
+        if driver == 'ERR':
+            raise RuntimeError('report failure')
+        original(driver, value, **kwargs)
+    node.setDriver = fail_err
+    en.mark_offline()
+    assert node.set['TIME'][0] == 0
+    assert node.set['ST'][0] == 0
+
+
+def test_changed_strike_invalidates_before_count_report(tmp_path, monkeypatch):
+    reset()
+    monkeypatch.setitem(en._S, 'persist_dir', str(tmp_path))
+    monkeypatch.setitem(en._S, 'started', True)
+    poly = FakePoly()
+    en.refresh(poly, 'ctl')
+    en._S['nodes']['wh57'].setDriver('ERR', 0)
+    poly.messages.clear()
+    assert en.inject_sim_strike()
+    en.refresh(poly, 'ctl')
+    reports = [d['driver'] for msg, topic in poly.messages if topic == 'status'
+               for d in msg.get('set', []) if d.get('address') == 'wh57']
+    assert reports.index('ERR') < reports.index('PULSCNT')
+
+
+@pytest.mark.parametrize('wall,mono', [(1100, 200), (900, 130), (1140, 130), (1030, 90)])
+def test_monitor_window_breaks_on_gap_or_clock_change(wall, mono):
+    reset()
+    assert en._monitor_sample(1000, 100) == 0
+    assert en._monitor_sample(wall, mono) == 0
+    assert en._S['monitor_window']['start'] == mono
+
+
+def test_monitor_window_accumulates_and_resets():
+    reset()
+    assert en._monitor_sample(1000, 100) == 0
+    assert en._monitor_sample(1030, 130) == 0
+    assert en._monitor_sample(1060, 160) == 0.01
+    assert en._monitor_sample(1090, 190) == 0.02
+    en._reset_monitoring_continuity()
+    assert en._S['monitor_window'] is None
+    assert en._monitor_sample(1120, 220) == 0
+
+
+def test_monitor_window_rejects_cumulative_clock_drift():
+    reset()
+    en._monitor_sample(1000, 100)
+    en._monitor_sample(1033, 130)
+    assert en._monitor_sample(1066, 160) == 0
+    assert en._S['monitor_window']['start'] == 160
+
+
+def test_simulated_monitoring_accumulates_but_stays_invalid(tmp_path, monkeypatch):
+    reset()
+    en._S.update(persist_dir=str(tmp_path), started=True)
+    clock = [datetime.now(timezone.utc).timestamp(), 100.0]
+    monkeypatch.setattr(en.time, 'time', lambda: clock[0])
+    monkeypatch.setattr(en.time, 'monotonic', lambda: clock[1])
+    poly = FakePoly()
+    en.refresh(poly, 'ctl')
+    for _ in range(2):
+        clock[0] += 30
+        clock[1] += 30
+        en.refresh(poly, 'ctl')
+    drivers = {d['driver']: d['value'] for d in en._S['nodes']['wh57'].drivers}
+    assert drivers['TIME'] == 0.01
+    assert drivers['ERR'] == 1
+    en.mark_offline()
+    assert en._S['monitor_window'] is None
+    assert {d['driver']: d['value'] for d in en._S['nodes']['wh57'].drivers}['TIME'] == 0
+
+
+def test_live_poll_never_establishes_monitor_window(tmp_path, monkeypatch):
+    reset()
+    en._S.update(persist_dir=str(tmp_path), started=True, simulate=False, host='gateway')
+    monkeypatch.setattr(en, 'fetch_livedata', lambda host: en.sim_livedata())
+    poly = FakePoly()
+    en.refresh(poly, 'ctl')
+    assert en._S['monitor_window'] is None
+    drivers = {d['driver']: d['value'] for d in en._S['nodes']['wh57'].drivers}
+    assert drivers['ERR'] == 1 and drivers['TIME'] == 0
+
+
+def test_opt_in_simulation_validity_sequence(tmp_path, monkeypatch):
+    reset()
+    en._S.update(persist_dir=str(tmp_path), started=True, simulation_validity=True)
+    clock = [datetime.now(timezone.utc).timestamp(), 100.0]
+    monkeypatch.setattr(en.time, 'time', lambda: clock[0])
+    monkeypatch.setattr(en.time, 'monotonic', lambda: clock[1])
+    poly = FakePoly()
+    en.refresh(poly, 'ctl')
+    node = en._S['nodes']['wh57']
+    def drivers():
+        return {d['driver']: d['value'] for d in node.drivers}
+    clock[0] += 60
+    clock[1] += 60
+    en.refresh(poly, 'ctl')
+    assert drivers()['ERR'] == 1  # No known strike.
+    assert en.inject_sim_strike()
+    poly.messages.clear()
+    en.refresh(poly, 'ctl')
+    assert drivers()['ERR'] == 0
+    reports = [(d['driver'], str(d['value'])) for msg, topic in poly.messages
+               if topic == 'status' for d in msg.get('set', []) if d.get('address') == 'wh57']
+    assert reports[0] == ('ERR', '1')
+    assert reports[-1] == ('ERR', '0')
+    clock[0] += 100
+    clock[1] += 100
+    en.refresh(poly, 'ctl')
+    assert drivers()['ERR'] == 1 and drivers()['TIME'] == 0
+    en.mark_offline()
+    assert drivers()['ERR'] == 1
+
+
+def test_live_validity_opt_in_is_ignored():
+    reset()
+    en.configure(FakePoly(), 'ctl', {'simulation': 'false', 'gateway_host': 'gateway', 'simulation_validity': 'true'})
+    assert not en._S['simulation_validity']
+
+
+@pytest.mark.parametrize('failure', ['missing_sensor', 'rejected_count', 'write_failure', 'node_failure', 'poll_gap', 'clock_jump'])
+def test_valid_monitoring_interruption_and_recovery(tmp_path, monkeypatch, failure):
+    reset()
+    en._S.update(persist_dir=str(tmp_path), started=True, simulation_validity=True)
+    clock = [datetime.now(timezone.utc).timestamp(), 100.0]
+    monkeypatch.setattr(en.time, 'time', lambda: clock[0])
+    monkeypatch.setattr(en.time, 'monotonic', lambda: clock[1])
+    poly = FakePoly()
+    def advance(seconds=30):
+        clock[0] += seconds
+        clock[1] += seconds
+        en.refresh(poly, 'ctl')
+    assert en.inject_sim_strike(datetime.now(timezone.utc)-timedelta(minutes=5))
+    en.refresh(poly, 'ctl')
+    advance()
+    advance()
+    node = en._S['nodes']['wh57']
+    def drivers():
+        return {d['driver']: d['value'] for d in node.drivers}
+    assert drivers()['ERR'] == 0 and drivers()['TIME'] == 0.01
+    original = en.sim_livedata
+    with monkeypatch.context() as m:
+        if failure == 'missing_sensor':
+            m.setattr(en, 'sim_livedata', lambda: dict(original(), lightning=[]))
+        elif failure == 'rejected_count':
+            def rejected():
+                raw = original()
+                raw['lightning'][0]['count'] = '2'
+                return raw
+            m.setattr(en, 'sim_livedata', rejected)
+        elif failure == 'write_failure':
+            assert en.inject_sim_strike()
+            m.setattr(en, '_atomic_write_json', lambda *args: False)
+        elif failure == 'node_failure':
+            def fail(readings):
+                raise RuntimeError('node update failure')
+            m.setattr(node, 'update', fail)
+        elif failure == 'clock_jump':
+            clock[0] += 60
+        advance(100 if failure == 'poll_gap' else 30)
+        assert drivers()['ERR'] == 1 and drivers()['TIME'] == 0
+    advance()
+    assert drivers()['ERR'] == 1
+    advance()
+    advance()
+    assert drivers()['ERR'] == 0 and drivers()['TIME'] >= 0.01
+    assert en._S['pending_strike'] is None
+    assert en._S['persist_ok']
+
+
+@pytest.fixture
+def accelerated_monitor(tmp_path, monkeypatch):
+    reset()
+    real_datetime = datetime
+    clock = [real_datetime.now(timezone.utc).timestamp(), 100.0]
+    class ClockDateTime(real_datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return real_datetime.fromtimestamp(clock[0], tz)
+    monkeypatch.setattr(en, 'datetime', ClockDateTime)
+    monkeypatch.setattr(en.time, 'time', lambda: clock[0])
+    monkeypatch.setattr(en.time, 'monotonic', lambda: clock[1])
+    en._S.update(persist_dir=str(tmp_path), started=True, simulation_validity=True)
+    poly = FakePoly()
+    assert en.inject_sim_strike()
+    en.refresh(poly, 'ctl')
+    def advance(seconds=30, polls=1):
+        for _ in range(polls):
+            clock[0] += seconds
+            clock[1] += seconds
+            en.refresh(poly, 'ctl')
+    def drivers():
+        return {d['driver']: d['value'] for d in en._S['nodes']['wh57'].drivers}
+    yield poly, advance, drivers
+    reset()
+
+
+def test_six_hour_simulated_restart_threshold(accelerated_monitor):
+    _, advance, drivers = accelerated_monitor
+    advance(polls=719)
+    assert drivers()['TIME'] == 5.99 and drivers()['DUR'] == 5.99
+    assert drivers()['ERR'] == 0
+    advance()
+    assert drivers()['TIME'] == 6 and drivers()['DUR'] == 6
+    assert drivers()['ERR'] == 0
+
+
+def test_repeated_strikes_preserve_monitoring_window(accelerated_monitor):
+    poly, advance, drivers = accelerated_monitor
+    advance(polls=120)
+    for count in (2, 3):
+        previous = drivers()['TIME']
+        assert en.inject_sim_strike()
+        en.refresh(poly, 'ctl')
+        assert drivers()['PULSCNT'] == count
+        assert drivers()['DUR'] == 0
+        assert drivers()['TIME'] == previous
+        assert drivers()['ERR'] == 0
+        advance(polls=120)
+
+
+def test_interruption_before_six_hour_threshold(accelerated_monitor):
+    _, advance, drivers = accelerated_monitor
+    advance(polls=719)
+    advance(seconds=100)
+    assert drivers()['DUR'] >= 6
+    assert drivers()['TIME'] == 0 and drivers()['ERR'] == 1
+    advance(polls=2)
+    assert drivers()['ERR'] == 0 and drivers()['TIME'] == 0.01
+
+
+def test_process_restart_preserves_strike_not_continuity(accelerated_monitor, tmp_path):
+    _, advance, drivers = accelerated_monitor
+    advance(polls=120)
+    stamp = en._S['lightning_history']['last_strike_ts']
+    en.stop()
+    reset()
+    en._S.update(persist_dir=str(tmp_path), started=True, simulation_validity=True)
+    en.refresh(FakePoly(), 'ctl')
+    assert en._S['lightning_history']['last_strike_ts'] == stamp
+    assert drivers()['PULSCNT'] == 1 and drivers()['DUR'] == 1
+    assert drivers()['TIME'] == 0 and drivers()['ERR'] == 1
+    advance(polls=2)
+    assert drivers()['TIME'] == 0.01 and drivers()['ERR'] == 0
+
+
+def test_mode_switch_keeps_history_separate(accelerated_monitor, tmp_path, monkeypatch):
+    poly, advance, drivers = accelerated_monitor
+    advance(polls=120)
+    sim_path = tmp_path / en.PERSIST_SIM_FILE
+    saved = sim_path.read_bytes()
+    en.stop()  # Avoid background refresh threads during deterministic test.
+    en.configure(poly, 'ctl', {'simulation': 'false', 'gateway_host': 'gateway', 'simulation_validity': 'true'})
+    monkeypatch.setattr(en, 'fetch_livedata', lambda host: {'lightning': [{'count': '0', 'timestamp': '--', 'distance': '--'}]})
+    en._S['started'] = True
+    en.refresh(poly, 'ctl')
+    live_path = tmp_path / en.PERSIST_LIVE_FILE
+    live = json.loads(live_path.read_text())
+    assert live['last_strike_ts'] is None and live['gateway_host'] == 'gateway'
+    assert drivers()['ERR'] == 1 and drivers()['TIME'] == 0
+    assert sim_path.read_bytes() == saved
+    en.stop()
+    en.configure(poly, 'ctl', {'simulation': 'true', 'simulation_validity': 'true'})
+    en._S['started'] = True
+    en.refresh(poly, 'ctl')
+    assert en._S['lightning_history']['last_strike_ts'] == json.loads(saved)['last_strike_ts']
+    assert drivers()['TIME'] == 0 and drivers()['ERR'] == 1
+    assert json.loads(live_path.read_text()) == live

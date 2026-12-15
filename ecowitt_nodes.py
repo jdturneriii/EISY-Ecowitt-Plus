@@ -18,11 +18,15 @@ Property ids: IoX loads programs at boot before a plugin starts, so standard ids
 
 import json
 import math
+import os
 import re
+import tempfile
 import threading
+import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 
 import udi_interface
 from udi_interface import Node
@@ -30,10 +34,19 @@ from udi_interface import Node
 LOGGER = udi_interface.LOGGER
 
 TIMEOUT = 10
+# Provisional simulation policy for the 30-second short poll.
+MAX_MONITOR_GAP = 90.0
+MAX_CLOCK_DRIFT = 5.0
 LIVEDATA_PATH = '/get_livedata_info'
 NOTICE_KEY = 'ecowitt'
 CONFIG_NOTICE_KEY = 'ecowitt_config'
 SIM_NOTICE_KEY = 'ecowitt_sim'
+
+# Lightning history persistence
+PERSIST_NOTICE_KEY = 'ecowitt_persist'
+PERSIST_SCHEMA_VERSION = 1
+PERSIST_LIVE_FILE = 'lightning_live.json'
+PERSIST_SIM_FILE = 'lightning_simulation.json'
 
 # unit string reported by the gateway (lower case, degree sign/spaces removed) -> UOM id
 UNIT_TABLES = {
@@ -58,6 +71,13 @@ _S = {
     'warned': set(),
     'logged_raw': False,
     'net_fail': 0,
+    'persist_dir': None,
+    'lightning_history': None,
+    'persist_ok': False,
+    'history_dirty': False,
+    'pending_strike': None,
+    'monitor_window': None,
+    'simulation_validity': False,
     'refresh_lock': threading.Lock(),
 }
 
@@ -69,13 +89,231 @@ NetError = ConnectionError
 # small pure helpers
 # --------------------------------------------------------------------------
 
+def _new_lightning_history():
+    """Return an empty lightning history with no assumed monitoring validity."""
+    return {
+        'schema_version': PERSIST_SCHEMA_VERSION,
+        'gateway_host': None,
+        'last_strike_ts': None,
+        'last_strike_distance': None,
+        'last_strike_distance_uom': None,
+        'last_strike_count': None,
+        'last_successful_monitor_ts': None,
+        'continuous_monitoring_since_ts': None,
+    }
+
+def _lightning_history_path(simulate):
+    """Return the history file path for the requested operating mode."""
+    persist_dir = _S['persist_dir']
+
+    if not persist_dir:
+        return None
+
+    filename = PERSIST_SIM_FILE if simulate else PERSIST_LIVE_FILE
+    return os.path.join(persist_dir, filename)
+
+def _atomic_write_json(path, data):
+    """Write JSON safely without overwriting an existing file in place."""
+    directory = os.path.dirname(os.path.abspath(path))
+    temp_path = None
+
+    try:
+        os.makedirs(directory, exist_ok=True)
+
+        with tempfile.NamedTemporaryFile(
+            mode='w',
+            encoding='utf-8',
+            dir=directory,
+            prefix='.lightning_',
+            suffix='.tmp',
+            delete=False,
+        ) as temp_file:
+            temp_path = temp_file.name
+            json.dump(data, temp_file, indent=2, allow_nan=False)
+            temp_file.write('\n')
+            temp_file.flush()
+            os.fsync(temp_file.fileno())
+
+        os.replace(temp_path, path)
+        temp_path = None
+        return True
+
+    except (OSError, ValueError, TypeError) as ex:
+        LOGGER.error('Could not save lightning history: %s', ex)
+        return False
+
+    finally:
+        if temp_path is not None:
+            try:
+                os.remove(temp_path)
+            except OSError as ex:
+                LOGGER.warning(
+                    'Could not remove temporary history file: %s', ex
+                )
+
+def _read_lightning_history(path):
+    """Read saved lightning history without assuming it is valid."""
+    if not path:
+        return None
+
+    try:
+        with open(path, 'r', encoding='utf-8') as history_file:
+            data = json.load(history_file)
+
+        if not isinstance(data, dict):
+            LOGGER.warning('Lightning history is not a JSON object')
+            return None
+
+        return data
+
+    except FileNotFoundError:
+        LOGGER.info('No saved lightning history found: %s', path)
+        return None
+
+    except (OSError, ValueError) as ex:
+        LOGGER.error('Could not read lightning history: %s', ex)
+        return None
+
+def _validate_lightning_history(data, simulate, host, now=None):
+    """Validate saved history structure, timestamps and gateway association."""
+    if not isinstance(data, dict):
+        return False
+
+    expected = _new_lightning_history()
+
+    if not expected.keys() <= data.keys():
+        return False
+
+    version = data['schema_version']
+    if type(version) is not int or version != PERSIST_SCHEMA_VERSION:
+        return False
+
+    expected_host = None if simulate else host
+
+    if not simulate and not host:
+        return False
+
+    if data['gateway_host'] != expected_host:
+        return False
+
+    now_ts = (now or datetime.now(timezone.utc)).timestamp()
+
+    # Validate timestamps.
+    for field in (
+        'last_strike_ts',
+        'last_successful_monitor_ts',
+        'continuous_monitoring_since_ts',
+    ):
+        value = data[field]
+
+        if value is not None:
+            if type(value) not in (int, float):
+                return False
+
+            if abs(value) > now_ts or not math.isfinite(value):
+                return False
+
+            if value <= 0 or value > now_ts:
+                return False
+
+    # Validate lightning strike count.
+    count = data['last_strike_count']
+
+    if count is not None:
+        if type(count) is not int or count < 0:
+            return False
+
+    # Validate distance and its unit.
+    distance = data['last_strike_distance']
+    uom = data['last_strike_distance_uom']
+
+    if distance is None:
+        if uom is not None:
+            return False
+    else:
+        if type(distance) not in (int, float):
+            return False
+
+        if _num(distance) is None or distance < 0:
+            return False
+
+        if type(uom) is not int or uom not in (83, 116):
+            return False
+
+    # Validate monitoring chronology.
+    last_monitor = data['last_successful_monitor_ts']
+    continuous_since = data['continuous_monitoring_since_ts']
+
+    if continuous_since is not None:
+        if last_monitor is None or continuous_since > last_monitor:
+            return False
+
+    return True
+
+def _initialize_lightning_history(simulate, host):
+    """Load the appropriate history without assuming monitoring continuity."""
+    _S['persist_ok'] = False
+    _S['lightning_history'] = None
+    _S['monitor_window'] = None
+
+    path = _lightning_history_path(simulate)
+
+    if not path:
+        LOGGER.error('Lightning persistence directory is not configured')
+        return False
+
+    if not simulate and not host:
+        LOGGER.error('Cannot initialize live history without a gateway host')
+        return False
+
+    if os.path.exists(path):
+        history = _read_lightning_history(path)
+
+        if not _validate_lightning_history(history, simulate, host):
+            LOGGER.error('Saved lightning history is invalid: %s', path)
+            return False
+
+        LOGGER.info('Loaded lightning history from %s', path)
+
+    else:
+        history = _new_lightning_history()
+        history['gateway_host'] = None if simulate else host
+        LOGGER.info('Creating new lightning history: %s', path)
+
+    # Recover a pending observation only within the same operating context.
+    pending = _S['pending_strike']
+    if pending is not None:
+        if not _validate_lightning_history(pending, simulate, host):
+            return False
+        if (history['last_strike_ts'] or 0) <= (pending['last_strike_ts'] or 0):
+            history = pending.copy()
+
+    # A restart cannot establish uninterrupted monitoring.
+    history['continuous_monitoring_since_ts'] = None
+
+    _S['lightning_history'] = history
+
+    if not _atomic_write_json(path, history):
+        return False
+
+    _S['persist_ok'] = True
+    _S['history_dirty'] = False
+    _S['pending_strike'] = None
+    if simulate and history['last_strike_ts'] is not None and _S['sim_strike']['ts'] is None:
+        distance = history['last_strike_distance']
+        if distance is not None and history['last_strike_distance_uom'] == 116:
+            distance *= 1.609344
+        _S['sim_strike'].update(count=history['last_strike_count'] or 0,
+                                ts=history['last_strike_ts'], distance=distance)
+    return True
+
 def _num(value):
     """Return value as a finite float, or None."""
     if value is None or isinstance(value, bool):
         return None
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if number != number or number in (float('inf'), float('-inf')):
         return None
@@ -107,7 +345,7 @@ def uom_for(kind, unit):
     if key in table:
         return table[key]
     if key:
-        _warn_once(('unit', kind, key), 'Unknown %s unit %r from Ecowitt gateway; showing default unit', kind, unit)
+        _warn_once(('unit', kind, key), 'Unknown %s unit %r from Ecowitt gateway; ignoring measurement', kind, unit)
     return None
 
 
@@ -120,16 +358,16 @@ def parse_reading(text):
     match = re.match(r'^\s*(-?\d+(?:\.\d+)?)\s*(.*)$', str(text))
     if not match:
         return None, ''
-    return float(match.group(1)), match.group(2).strip()
+    return _num(match.group(1)), match.group(2).strip()
 
-
-def hours_since_epoch(stamp, now=None):
-    """Elapsed hours since a Unix timestamp, truncated to 2 decimals, or None."""
+def _normalize_epoch(stamp, now=None):
+    """Return a valid Unix timestamp in seconds, or None."""
     value = _num(stamp)
 
     if value is None or value <= 0:
         return None
 
+    # Convert milliseconds to seconds.
     if value > 1e11:
         value /= 1000.0
 
@@ -139,9 +377,162 @@ def hours_since_epoch(stamp, now=None):
     if value > now_ts:
         return None
 
+    return value
+
+
+def hours_since_epoch(stamp, now=None):
+    """Elapsed hours since a Unix timestamp, truncated to 2 decimals, or None."""
+    now = now or datetime.now(timezone.utc)
+    value = _normalize_epoch(stamp, now)
+
+    if value is None:
+        return None
+
     # Truncate rather than round to prevent premature restart.
-    elapsed_seconds = now_ts - value
+    elapsed_seconds = now.timestamp() - value
     return int(elapsed_seconds / 36) / 100.0
+
+
+def _record_lightning_observation(history, readings, now=None):
+    """Record a valid lightning observation without erasing newer history."""
+    if not isinstance(history, dict):
+        return False
+
+    if not readings.get('has_wh57'):
+        return False
+
+    now = now or datetime.now(timezone.utc)
+
+    count = readings.get('strike_count')
+
+    if type(count) is not int or count < 0:
+        return False
+
+    raw_stamp = readings.get('strike_ts')
+    stamp = _normalize_epoch(raw_stamp, now)
+
+    if stamp is None:
+        # Accept an initial no-strike observation.
+        if (
+            raw_stamp is None
+            and not readings.get('strike_timestamp_invalid', False)
+            and count == 0
+            and history['last_strike_ts'] is None
+            and history['last_strike_count'] in (None, 0)
+            and readings.get('strike_dist') is None
+        ):
+            history['last_strike_count'] = 0
+            return True
+
+        return False
+
+    previous_stamp = history['last_strike_ts']
+    previous_count = history['last_strike_count']
+
+    # Reject observations older than the saved strike.
+    if previous_stamp is not None and stamp < previous_stamp:
+        return False
+
+    # Reject count increases without a newer strike timestamp.
+    if (
+        previous_stamp is not None
+        and stamp == previous_stamp
+        and previous_count is not None
+        and count > previous_count
+    ):
+        return False
+
+    # Record a newly detected strike.
+    if previous_stamp is None or stamp > previous_stamp:
+        distance = None
+        distance_uom = None
+
+        reading = readings.get('strike_dist')
+
+        if isinstance(reading, (tuple, list)) and len(reading) == 2:
+            value, unit = reading
+
+            if (
+                type(value) in (int, float)
+                and _num(value) is not None
+                and value >= 0
+            ):
+                uom = uom_for('dist', unit)
+
+                if uom in (83, 116):
+                    distance = value
+                    distance_uom = uom
+
+        history['last_strike_ts'] = stamp
+        history['last_strike_distance'] = distance
+        history['last_strike_distance_uom'] = distance_uom
+
+    # Record the current count, allowing daily count resets.
+    history['last_strike_count'] = count
+
+    return True
+
+def _save_lightning_observation(readings, now=None):
+    """Validate and persist a lightning observation when history changes."""
+    if not _S['persist_ok']:
+        _retain_pending_observation(readings, now)
+        return False
+
+    history = _S['lightning_history']
+
+    if not isinstance(history, dict):
+        return False
+
+    now = now or datetime.now(timezone.utc)
+
+    # Work on a copy to protect the committed history.
+    candidate = history.copy()
+
+    if not _record_lightning_observation(candidate, readings, now):
+        return False
+
+    simulate = is_simulating()
+    host = _S['host']
+
+    if not _validate_lightning_history(candidate, simulate, host, now):
+        return False
+
+    # Avoid unnecessary disk writes.
+    if candidate == history and not _S['history_dirty']:
+        return True
+
+    path = _lightning_history_path(simulate)
+    # Stage evidence before any write, including writes that raise.
+    _S['pending_strike'] = candidate.copy()
+    _S['pending_strike']['continuous_monitoring_since_ts'] = None
+    if not path:
+        _S['persist_ok'] = False
+        return False
+    try:
+        saved = _atomic_write_json(path, candidate)
+    except Exception:
+        _S['persist_ok'] = False
+        raise
+    if not saved:
+        _S['persist_ok'] = False
+        return False
+    _S['lightning_history'] = candidate
+    _S['history_dirty'] = False
+    _S['pending_strike'] = None
+    return True
+
+def _retain_pending_observation(readings, now=None):
+    """Keep valid strike evidence in RAM even if history cannot be loaded."""
+    # Retain newer evidence even during a prolonged storage outage.
+    base = _S['pending_strike'] or _S['lightning_history']
+    if not isinstance(base, dict):
+        base = _new_lightning_history()
+        base['gateway_host'] = None if is_simulating() else _S['host']
+    candidate = base.copy()
+    if (_record_lightning_observation(candidate, readings, now)
+            and _validate_lightning_history(candidate, is_simulating(), _S['host'], now)):
+        candidate['continuous_monitoring_since_ts'] = None
+        _S['pending_strike'] = candidate
 
 def _dv(driver, uom, name):
     return {'driver': driver, 'value': 0, 'uom': uom, 'name': name}
@@ -152,20 +543,32 @@ def _dv(driver, uom, name):
 # --------------------------------------------------------------------------
 
 def is_simulating():
-    return bool(_S['simulate']) or not _S['host']
-
+    return bool(_S['simulate'])
 
 def inject_sim_strike(now=None):
-    """Add one fake lightning strike. Returns False (and does nothing) when not simulating."""
-    if not is_simulating():
-        return False
-    strike = _S['sim_strike']
-    strike['distance'] = SIM_STRIKE_DISTANCES[strike['count'] % len(SIM_STRIKE_DISTANCES)]
-    strike['count'] += 1
-    strike['ts'] = int((now or datetime.now(timezone.utc)).timestamp())
-    LOGGER.info('Simulated lightning strike #%d at %s km', strike['count'], strike['distance'])
-    return True
+    """Add one fake lightning strike. Returns False when not simulating."""
+    with _S['refresh_lock']:
+        if not is_simulating():
+            return False
 
+        strike = _S['sim_strike']
+
+        strike['distance'] = SIM_STRIKE_DISTANCES[
+            strike['count'] % len(SIM_STRIKE_DISTANCES)
+        ]
+
+        strike['count'] += 1
+        strike['ts'] = int(
+            (now or datetime.now(timezone.utc)).timestamp()
+        )
+
+        LOGGER.info(
+            'Simulated lightning strike #%d at %s km',
+            strike['count'],
+            strike['distance']
+        )
+
+        return True
 
 def sim_livedata():
     """Deterministic fake /get_livedata_info reply. Shape is an UNVERIFIED guess."""
@@ -184,7 +587,7 @@ def sim_livedata():
             {'id': '0x0B', 'val': '%s mph' % wspeed},
         ],
         'lightning': [{
-            'distance': ('%s km' % strike['distance']) if has_strike else '--',
+            'distance': ('%s km' % strike['distance']) if has_strike and strike['distance'] is not None else '--',
             'timestamp': str(strike['ts']) if has_strike else '--',
             'count': str(strike['count']),
         }],
@@ -212,6 +615,20 @@ def fetch_livedata(host):
     return data
 
 
+def _parse_count(value):
+    """Parse a nonnegative integer without binary floating-point rounding."""
+    if type(value) not in (int, float, str):
+        return None
+    try:
+        number = Decimal(str(value))
+        if (not number.is_finite() or number < 0 or number > 2**53 - 1
+                or number != number.to_integral_value()):
+            return None
+        return int(number)
+    except (InvalidOperation, ValueError, OverflowError):
+        return None
+
+
 def normalize(raw):
     """Turn a livedata reply into neutral readings. Missing/blank values stay None."""
     out = {'has_ws90': False, 'has_wh57': False,
@@ -219,7 +636,8 @@ def normalize(raw):
            'strike_count': None, 'strike_dist': None, 'strike_ts': None}
     if not isinstance(raw, dict):
         return out
-    for entry in raw.get('common_list') or []:
+    entries = raw.get('common_list')
+    for entry in entries if isinstance(entries, list) else []:
         if not isinstance(entry, dict):
             continue
         key = ITEM_IDS.get(str(entry.get('id', '')).strip().lower())
@@ -236,18 +654,19 @@ def normalize(raw):
         lightning = lightning[0] if lightning else None
     if isinstance(lightning, dict):
         out['has_wh57'] = True
-                # Lightning count must be a non-negative whole number.
-        count = _num(lightning.get('count'))
-
-        if count is not None and count >= 0 and count.is_integer():
-            out['strike_count'] = int(count)
+        # Lightning count must be a non-negative whole number.
+        out['strike_count'] = _parse_count(lightning.get('count'))
 
         # Distance may contain a measurement unit.
         dist, unit = parse_reading(lightning.get('distance'))
         out['strike_dist'] = (dist, unit) if dist is not None else None
 
         # Timestamp must be strictly numeric.
-        out['strike_ts'] = _num(lightning.get('timestamp'))
+        stamp = lightning.get('timestamp')
+        out['strike_ts'] = _num(stamp)
+        out['strike_timestamp_invalid'] = (
+            out['strike_ts'] is None and stamp != '--'
+        )
     return out
 
 
@@ -262,6 +681,8 @@ def _set_measure(node, driver, reading, kind):
     value = round(reading[0], 2)
     uom = uom_for(kind, reading[1])
     if uom is None:
+        if kind in UNIT_TABLES:
+            return
         node.setDriver(driver, value)
     else:
         node.setDriver(driver, value, uom=uom)
@@ -308,14 +729,16 @@ class EcowittWH57(Node):
     drivers = [
         _dv('ST', 25, 'Sensor Status'),
         {'driver': 'ERR', 'value': 1, 'uom': 25, 'name': 'Lightning Monitoring Status'},
-        _dv('LTNG_COUNT', 56, 'Lightning Strikes'),
+        _dv('PULSCNT', 56, 'Lightning Strikes'),
         _dv('DISTANC', 83, 'Last Strike Distance'),
         _dv('DUR', 20, 'Hours Since Last Strike'),
+        _dv('TIME', 20, 'Continuous Monitoring Hours'),
     ]
 
     def update(self, readings):
         if not readings.get('has_wh57'):
             self.setDriver('ERR', 1)
+            self.setDriver('TIME', 0)
             self.setDriver('ST', 0)
             return
 
@@ -334,10 +757,11 @@ class EcowittWH57(Node):
         # Invalidate monitoring if required data is unavailable.
         if not count_valid or hours is None:
             self.setDriver('ERR', 1)
+            self.setDriver('TIME', 0)
 
         # Update the lightning count only when valid.
         if count_valid:
-            self.setDriver('LTNG_COUNT', count)
+            self.setDriver('PULSCNT', count)
 
         # Preserve previous distance and duration when unavailable.
         _set_measure(self, 'DISTANC', readings.get('strike_dist'), 'dist')
@@ -377,73 +801,190 @@ def configure(poly, primary, params):
     host = host.rstrip('/')
     sim_text = params.get('simulation')
     sim_text = 'true' if sim_text is None else str(sim_text).strip().lower()
-    simulate = sim_text not in ('false', '0', 'no', 'off')
-    changed = (host != _S['host']) or (simulate != _S['simulate'])
-    _S['host'] = host
-    _S['simulate'] = simulate
-    if changed:
-        _S['net_fail'] = 0
-        _S['logged_raw'] = False
-        _notice(poly, NOTICE_KEY)
+    valid_sim = sim_text in ('true', '1', 'yes', 'on', 'false', '0', 'no', 'off')
+    simulate = sim_text in ('true', '1', 'yes', 'on')
+    if not valid_sim:
+        host = ''  # Invalid configuration must not initiate live or simulated polling.
+
+    simulation_validity = simulate and str(params.get('simulation_validity', 'false')).strip().lower() == 'true'
+    with _S['refresh_lock']:
+        changed = (simulation_validity != _S['simulation_validity']) or (host != _S['host']) or (simulate != _S['simulate'])
+        _S['host'] = host
+        _S['simulate'] = simulate
+        _S['simulation_validity'] = simulation_validity
+
+        if changed:
+            mark_offline()
+            _S['net_fail'] = 0
+            _S['logged_raw'] = False
+            _S['lightning_history'] = None
+            _S['pending_strike'] = None
+            _S['history_dirty'] = False
+            _S['persist_ok'] = False
+            _notice(poly, NOTICE_KEY)
+
     if is_simulating():
         _notice(poly, SIM_NOTICE_KEY,
                 'SIMULATION MODE: the values shown are simulated, not from a real Ecowitt gateway.')
     else:
         _notice(poly, SIM_NOTICE_KEY)
-    if not simulate and not host:
+    if not valid_sim:
+        _notice(poly, CONFIG_NOTICE_KEY, 'Invalid simulation parameter; monitoring disabled until corrected.')
+    elif not simulate and not host:
         _notice(poly, CONFIG_NOTICE_KEY,
-                'simulation is false but gateway_host is empty. Enter the gateway address; staying in simulation until then.')
+                'simulation is false but gateway_host is empty. Enter the gateway address. Live monitoring is unavailable until configured.')
     else:
         _notice(poly, CONFIG_NOTICE_KEY)
     if changed and _S['started']:
         threading.Thread(target=refresh, args=(poly, primary), daemon=True).start()
     return changed
 
+def start(poly, primary, persist_dir=None):
+    with _S['refresh_lock']:
+        _S['persist_dir'] = persist_dir
+        _S['lightning_history'] = None
+        _S['persist_ok'] = False
+        mark_offline()
+        _S['started'] = True
 
-def start(poly, primary):
-    _S['started'] = True
-    threading.Thread(target=refresh, args=(poly, primary), daemon=True).start()
-
+    threading.Thread(
+        target=refresh,
+        args=(poly, primary),
+        daemon=True
+    ).start()
 
 def stop():
-    _S['started'] = False
+    with _S['refresh_lock']:
+        _S['started'] = False
+        _S['persist_ok'] = False
+        _S['lightning_history'] = None
+        mark_offline()
+
+def _reset_monitoring_continuity():
+    """Reset uninterrupted monitoring without losing strike history."""
+    _S['monitor_window'] = None
+    history = _S['lightning_history']
+
+    if isinstance(history, dict) and history['continuous_monitoring_since_ts'] is not None:
+        history['continuous_monitoring_since_ts'] = None
+        _S['history_dirty'] = True
+
+def _monitor_sample(wall=None, monotonic=None):
+    """Advance a runtime-only simulated monitoring window after a successful poll.
+
+    Never infer live sensor freshness from gateway HTTP success. Monotonic time
+    measures elapsed duration; wall time is checked for discontinuities.
+    """
+    wall = time.time() if wall is None else wall
+    monotonic = time.monotonic() if monotonic is None else monotonic
+    previous = _S['monitor_window']
+    if not math.isfinite(wall) or not math.isfinite(monotonic):
+        _reset_monitoring_continuity()
+        return 0
+    start = monotonic
+    if previous is not None:
+        elapsed = monotonic - previous['mono']
+        wall_elapsed = wall - previous['wall']
+        if (0 <= elapsed <= MAX_MONITOR_GAP and wall_elapsed >= 0
+                and abs(wall_elapsed - elapsed) <= MAX_CLOCK_DRIFT
+                and abs((wall - previous['start_wall'])
+                        - (monotonic - previous['start'])) <= MAX_CLOCK_DRIFT):
+            start = previous['start']
+        else:
+            _reset_monitoring_continuity()
+    start_wall = previous['start_wall'] if previous is not None and _S['monitor_window'] is not None else wall
+    _S['monitor_window'] = dict(start=start, start_wall=start_wall,
+                                mono=monotonic, wall=wall)
+    return min(100000, int((monotonic - start) / 36) / 100.0)
 
 
 def mark_offline():
+    # Reset internal monitoring continuity before
+    # publishing offline node status.
+    _reset_monitoring_continuity()
+
     for node in list(_S['nodes'].values()):
-        try:
-            if getattr(node, 'id', None) == 'ecowittwh57':
-                node.setDriver('ERR', 1)
-
-            node.setDriver('ST', 0)
-        except Exception as ex:
-            LOGGER.debug('Could not mark %s offline: %s', getattr(node, 'address', '?'), ex)
-
+        updates = [('ST', 0)]
+        if getattr(node, 'id', None) == 'ecowittwh57':
+            updates = [('ERR', 1), ('TIME', 0)] + updates
+        for driver, value in updates:
+            try:
+                node.setDriver(driver, value, force=True)
+            except Exception as ex:
+                LOGGER.warning('Could not invalidate %s %s: %s',
+                               getattr(node, 'address', '?'), driver, ex)
 
 def _ensure_nodes(poly, primary, readings):
     """Create any node whose hardware appears in the readings; return {role: node}."""
     for role, address, name, cls, present in NODE_SPECS:
         if role in _S['nodes'] or not present(readings):
             continue
+
         node = cls(poly, primary, poly.getValidAddress(address), poly.getValidName(name))
+
+        # Never inherit monitoring validity or continuity
+        # from previously stored Polyglot driver values.
+        if role == 'wh57':
+            node.setDriver('ERR', 1, report=False)
+            node.setDriver('TIME', 0, report=False)
+
         poly.addNode(node)
         _S['nodes'][role] = node
-        LOGGER.info('Added %s node %s (%s)', cls.id, address, name)
-    return _S['nodes']
 
+        # Explicitly publish invalid monitoring and zero
+        # continuous monitoring hours after registration.
+        if role == 'wh57':
+            node.setDriver('ERR', 1, force=True)
+            node.setDriver('TIME', 0, force=True)
+
+        LOGGER.info('Added %s node %s (%s)', cls.id, address, name)
+
+    return _S['nodes']
 
 def refresh(poly, primary):
     """Read the gateway (or the simulation) once and update every node."""
-    if not _S['started']:
-        return
     if not _S['refresh_lock'].acquire(False):
         return
+
     try:
+        if not _S['started']:
+            return
+
+        # Initialize lightning history when required.
+        if not _S['persist_ok']:
+            try:
+                initialized = _initialize_lightning_history(
+                    is_simulating(), _S['host']
+                )
+            except Exception as ex:
+                initialized = False
+                _S['persist_ok'] = False
+
+                LOGGER.error(
+                    'Unexpected lightning initialization error: %s',
+                    ex,
+                    exc_info=True
+                )
+
+            if initialized:
+                _notice(poly, PERSIST_NOTICE_KEY)
+            else:
+                _notice(
+                    poly,
+                    PERSIST_NOTICE_KEY,
+                    'Lightning history is unavailable. '
+                    'Lightning monitoring status remains invalid.'
+                )
+
         try:
             if is_simulating():
                 _S['tick'] += 1
                 raw = sim_livedata()
             else:
+                if not _S['host']:
+                    mark_offline()
+                    return
+
                 raw = fetch_livedata(_S['host'])
                 if not _S['logged_raw']:
                     _S['logged_raw'] = True
@@ -458,13 +999,120 @@ def refresh(poly, primary):
         _S['net_fail'] = 0
         _notice(poly, NOTICE_KEY)
         readings = normalize(raw)
+
+        # Revoke validity before publishing a changed strike observation.
+        prior = _S['lightning_history'] or {}
+        wh57 = _S['nodes'].get('wh57')
+        if wh57 is not None and (
+            _normalize_epoch(readings.get('strike_ts')) != prior.get('last_strike_ts')
+            or readings.get('strike_count') != prior.get('last_strike_count')
+        ):
+            wh57.setDriver('ERR', 1)
+
+        # Record and persist the latest lightning observation.
+        try:
+            lightning_saved = _save_lightning_observation(readings)
+        except Exception as ex:
+            lightning_saved = False
+            _S['persist_ok'] = False
+
+            LOGGER.error(
+                'Unexpected lightning persistence error: %s',
+                ex,
+                exc_info=True
+            )
+        if not lightning_saved:
+            if not _S['persist_ok']:
+                _retain_pending_observation(readings)
+                _notice(
+                    poly,
+                    PERSIST_NOTICE_KEY,
+                    'Lightning history is unavailable. '
+                    'Lightning monitoring status remains invalid.'
+                )
+
         nodes = _ensure_nodes(poly, primary, readings)
+
+        # Invalidate lightning monitoring before publishing readings
+        # when the observation could not be saved.
+        if not lightning_saved:
+            # Interrupt internal monitoring continuity.
+            _reset_monitoring_continuity()
+
+            wh57 = nodes.get('wh57')
+
+            if wh57 is not None:
+                wh57.setDriver('ERR', 1)
+                wh57.setDriver('TIME', 0)
+
         for role, node in nodes.items():
             try:
+                if role == 'wh57':
+                    # Revoke validity before any measurement publication in opt-in tests.
+                    if _S['simulation_validity']:
+                        node.setDriver('ERR', 1, force=True)
+                    # Never publish an older strike age than the retained evidence.
+                    history = _S['lightning_history'] or {}
+                    pending = _S['pending_strike'] or {}
+                    latest = max(history.get('last_strike_ts') or 0,
+                                 pending.get('last_strike_ts') or 0)
+                    stamp = _normalize_epoch(readings.get('strike_ts'))
+                    if latest and (stamp is None or stamp < latest):
+                        readings = dict(readings, strike_ts=latest, strike_dist=None)
                 node.update(readings)
+                if role == 'wh57':
+                    # Only the synthetic source has established freshness today.
+                    # Keep ERR invalid until end-to-end validity is tested.
+                    if (is_simulating() and lightning_saved and _S['persist_ok']
+                            and readings.get('has_wh57')):
+                        hours = _monitor_sample()
+                        node.setDriver('TIME', hours)
+                        # Unknown last strike must not authorize a restart.
+                        if (_S['simulation_validity'] and _S['monitor_window'] is not None
+                                and hours > 0 and stamp is not None
+                                and stamp == history.get('last_strike_ts')
+                                and _S['pending_strike'] is None):
+                            node.setDriver('ERR', 0, force=True)
+                    else:
+                        _reset_monitoring_continuity()
+                        node.setDriver('ERR', 1)
+                        node.setDriver('TIME', 0)
             except Exception as ex:
-                LOGGER.error('Could not update Ecowitt node %s: %s', role, ex, exc_info=True)
+                LOGGER.error(
+                    'Could not update Ecowitt node %s: %s',
+                    role,
+                    ex,
+                    exc_info=True
+                )
+
+                # Invalidate the affected node without
+                # interrupting updates to other nodes.
+                try:
+                    if role == 'wh57':
+                        _reset_monitoring_continuity()
+                        node.setDriver('ERR', 1)
+                        node.setDriver('TIME', 0)
+
+                    node.setDriver('ST', 0)
+
+                except Exception as status_ex:
+                    LOGGER.error(
+                        'Could not invalidate Ecowitt node %s: %s',
+                        role,
+                        status_ex,
+                        exc_info=True
+                    )
+
     except Exception as ex:
-        LOGGER.error('Ecowitt refresh failed: %s', ex, exc_info=True)
+        LOGGER.error(
+            'Ecowitt refresh failed: %s',
+            ex,
+            exc_info=True
+        )
+
+        # Monitoring cannot be trusted after an unexpected
+        # refresh failure.
+        mark_offline()
+
     finally:
         _S['refresh_lock'].release()

@@ -251,7 +251,7 @@
           "editor": "ecw_online"
         },
         {
-          "id": "LTNG_COUNT",
+          "id": "PULSCNT",
           "name": "Lightning Strikes",
           "editor": "ecw_count"
         },
@@ -261,13 +261,18 @@
           "editor": "ecw_dist"
         },
         {
-        "id": "ERR",
-        "name": "Lightning Monitoring Status",
-        "editor": "ecw_monitoring"
+          "id": "ERR",
+          "name": "Lightning Monitoring Status",
+          "editor": "ecw_monitoring"
         },
         {
           "id": "DUR",
           "name": "Hours Since Last Strike",
+          "editor": "ecw_hours"
+        },
+        {
+          "id": "TIME",
+          "name": "Continuous Monitoring Hours",
           "editor": "ecw_hours"
         }
       ],
