@@ -3002,3 +3002,83 @@ def test_mode_switch_keeps_history_separate(accelerated_monitor, tmp_path, monke
     assert en._S['lightning_history']['last_strike_ts'] == json.loads(saved)['last_strike_ts']
     assert drivers()['TIME'] == 0 and drivers()['ERR'] == 1
     assert json.loads(live_path.read_text()) == live
+
+
+@pytest.mark.parametrize('daily_count', [1500, 10000, 100000])
+def test_high_volume_daily_storm(accelerated_monitor, tmp_path, monkeypatch, daily_count):
+    poly, advance, drivers = accelerated_monitor
+    original_write = en._atomic_write_json
+    writes = []
+
+    def tracked_write(path, data):
+        writes.append(data['last_strike_count'])
+        return original_write(path, data)
+
+    monkeypatch.setattr(en, '_atomic_write_json', tracked_write)
+    previous = 1
+    # One initial strike is already present in the fixture. Distribute the
+    # remaining strikes over 2880 thirty-second polls, without sleeping.
+    for poll in range(1, 2881):
+        count = 1 + (daily_count - 1) * poll // 2880
+        if count != previous:
+            en._S['sim_strike'].update(count=count, distance=12,
+                                       ts=int(en.time.time() + 30))
+        advance()
+        state = drivers()
+        assert state['PULSCNT'] == count
+        assert state['TIME'] == int(poll * 30 / 36) / 100
+        if poll >= 2:
+            assert state['ERR'] == 0
+        if count != previous:
+            assert state['DUR'] == 0
+        assert state['DUR'] < 0.10
+        previous = count
+        poly.messages.clear()
+    saved = json.loads((tmp_path / en.PERSIST_SIM_FILE).read_text())
+    assert saved['last_strike_count'] == daily_count
+    assert saved['last_strike_ts'] == en._S['sim_strike']['ts']
+    assert len(writes) == min(daily_count - 1, 2880)
+    assert list(tmp_path.glob('.lightning_*.tmp')) == []
+
+
+def test_high_volume_burst_reset_and_recovery(accelerated_monitor, tmp_path):
+    poly, advance, drivers = accelerated_monitor
+    advance(polls=2)
+    for count in (1500, 1600, 10000, 100000):
+        en._S['sim_strike'].update(count=count, distance=5,
+                                   ts=int(en.time.time() + 30))
+        advance()
+        assert drivers()['PULSCNT'] == count
+        assert drivers()['DUR'] == 0 and drivers()['ERR'] == 0
+    stamp = en._S['sim_strike']['ts']
+    en._S['sim_strike']['count'] = 0
+    advance(polls=2)
+    assert drivers()['PULSCNT'] == 0 and drivers()['ERR'] == 0
+    assert drivers()['DUR'] == 0.01
+    assert en._S['lightning_history']['last_strike_ts'] == stamp
+    en._S['sim_strike'].update(count=1500, ts=int(en.time.time() + 30))
+    advance()
+    assert drivers()['PULSCNT'] == 1500 and drivers()['DUR'] == 0
+    saved = json.loads((tmp_path / en.PERSIST_SIM_FILE).read_text())
+    en.stop()
+    reset()
+    en._S.update(persist_dir=str(tmp_path), started=True, simulation_validity=True)
+    en.refresh(poly, 'ctl')
+    assert drivers()['PULSCNT'] == 1500
+    assert drivers()['TIME'] == 0 and drivers()['ERR'] == 1
+    assert en._S['lightning_history']['last_strike_ts'] == saved['last_strike_ts']
+    advance(polls=12)
+    assert drivers()['TIME'] == 0.10 and drivers()['DUR'] == 0.10
+    assert drivers()['ERR'] == 0
+
+
+def test_high_volume_same_timestamp_increase_fails_closed(accelerated_monitor):
+    _, advance, drivers = accelerated_monitor
+    advance(polls=2)
+    en._S['sim_strike']['count'] = 1500
+    advance()
+    assert drivers()['PULSCNT'] == 1500
+    assert drivers()['ERR'] == 1 and drivers()['TIME'] == 0
+    en._S['sim_strike']['ts'] = int(en.time.time() + 30)
+    advance(polls=3)
+    assert drivers()['ERR'] == 0 and drivers()['TIME'] == 0.01
