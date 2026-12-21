@@ -967,7 +967,7 @@ def _set_measure(node, driver, reading, kind, precision=2):
         node.setDriver(driver, value, uom=uom)
 
 
-def _set_sensor_levels(node, readings, role):
+def _set_sensor_levels(node, readings, role, force=False):
     """Publish integer diagnostics; -1 means no usable reported value.
 
     These are informational. A failure to publish either new driver must not
@@ -976,7 +976,7 @@ def _set_sensor_levels(node, readings, role):
     for driver, key in (('BATLVL', role + '_battery'), ('RFSS', role + '_signal')):
         value = readings.get(key)
         try:
-            node.setDriver(driver, value if value is not None else -1)
+            node.setDriver(driver, value if value is not None else -1, force=force)
         except Exception as ex:
             LOGGER.warning('Could not publish %s %s: %s', role, driver, ex)
 
@@ -1364,9 +1364,12 @@ def _update_live_wh57(node, readings, lightning_saved):
     age = hours_since_epoch(stamp)
     if age is not None or first:
         node.setDriver('DUR', min(age, 100000) if age is not None else 0)
-    node.setDriver('ST', 1 if signal in (1, 2, 3, 4) else 0)
+    # A successful node Query can correct stale IoX values after registration.
+    # Retry these three live status reports on every poll, even if the local
+    # driver cache is unchanged. Leave strike and monitoring timers unchanged.
+    node.setDriver('ST', 1 if signal in (1, 2, 3, 4) else 0, force=True)
     node.setDriver('TIME', hours)
-    _set_sensor_levels(node, readings, 'wh57')
+    _set_sensor_levels(node, readings, 'wh57', force=True)
     if valid:
         node.setDriver('ERR', 0)
     _S['live_display_initialized'] = True

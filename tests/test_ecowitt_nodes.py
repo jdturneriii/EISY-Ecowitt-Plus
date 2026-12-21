@@ -3901,3 +3901,64 @@ def test_signal_threshold_change_resets_only_monitoring(live_monitor, monkeypatc
     assert en._S['monitor_window'] is None
     assert poll(0)['ERR'] == 1
     assert poll(60)['ERR'] == 0
+
+
+# IoX can miss initial status updates while Polyglot's Node caches the values.
+# Exercise the real udi_interface Node.setDriver/reportDriver path, not merely
+# the FakeNode driver dictionary.
+def test_live_wh57_resends_unchanged_status_after_missed_startup_reports(live_monitor, monkeypatch):
+    poly, _, _, poll = live_monitor
+    observed = {'ST': '0', 'BATLVL': '-1', 'RFSS': '-1'}
+    dropped = True
+    old_send = poly.send
+
+    def send(message, topic):
+        old_send(message, topic)
+        if topic != 'status':
+            return
+        for driver in message.get('set', []):
+            if driver.get('address') == 'wh57' and driver['driver'] in observed:
+                if not dropped:
+                    observed[driver['driver']] = str(driver['value'])
+
+    monkeypatch.setattr(poly, 'send', send)
+    initial = poll(0)
+    assert initial['ST'] == 1 and initial['BATLVL'] == 5 and initial['RFSS'] == 4
+    assert observed == {'ST': '0', 'BATLVL': '-1', 'RFSS': '-1'}
+    dropped = False
+    poly.messages.clear()
+    state = poll(60)
+    assert state['ERR'] == 0 and state['TIME'] > 0
+    assert observed == {'ST': '1', 'BATLVL': '5', 'RFSS': '4'}
+    # No duplicate count or distance event is introduced.
+    reports = [(d['address'], d['driver'], d['value'])
+               for message, topic in poly.messages if topic == 'status'
+               for d in message.get('set', [])]
+    assert not any(addr == 'wh57' and driver in ('PULSCNT', 'DISTANC')
+                   for addr, driver, _ in reports)
+    assert not any(addr == 'ws90' and driver in ('ST', 'BATLVL', 'RFSS')
+                   for addr, driver, _ in reports)
+
+
+@pytest.mark.parametrize('grade,expected_status,expected_signal', [
+    ('0', '0', '0'), ('--', '0', '-1'), ('1', '1', '1'), ('4', '1', '4'),
+])
+def test_wh57_repeats_live_status_on_stable_good_and_bad_signal(
+        live_monitor, grade, expected_status, expected_signal):
+    poly, _, sensors, poll = live_monitor
+    sensors[1]['signal'] = grade
+    poll(0)
+    poll(60)
+    poly.messages.clear()
+    state = poll()
+    reports = {d['driver']: str(d['value'])
+               for message, topic in poly.messages if topic == 'status'
+               for d in message.get('set', []) if d['address'] == 'wh57'}
+    assert reports['ST'] == expected_status
+    assert reports['RFSS'] == expected_signal
+    assert reports['BATLVL'] == '5'
+    assert state['TIME'] == (0.02 if grade == '4' else 0)
+    assert state['ERR'] == (0 if grade == '4' else 1)
+    # Valid, unchanged ERR is not forced; existing program triggers unchanged.
+    if grade == '4':
+        assert 'ERR' not in reports
