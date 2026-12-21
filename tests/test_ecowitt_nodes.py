@@ -65,7 +65,8 @@ def reset():
         history_dirty=False,
         pending_strike=None,
         monitor_window=None,
-        simulation_validity=False
+        simulation_validity=False,
+        live_display_initialized=False
     )
 
 
@@ -2806,10 +2807,12 @@ def test_simulated_monitoring_accumulates_but_stays_invalid(tmp_path, monkeypatc
     assert {d['driver']: d['value'] for d in en._S['nodes']['wh57'].drivers}['TIME'] == 0
 
 
-def test_live_poll_never_establishes_monitor_window(tmp_path, monkeypatch):
+def test_live_poll_without_auxiliary_status_never_establishes_monitor_window(tmp_path, monkeypatch):
     reset()
     en._S.update(persist_dir=str(tmp_path), started=True, simulate=False, host='gateway')
     monkeypatch.setattr(en, 'fetch_livedata', lambda host: en.sim_livedata())
+    monkeypatch.setattr(en, 'fetch_sensors', lambda host: [])
+    monkeypatch.setattr(en, 'fetch_device_info', lambda host: {})
     poly = FakePoly()
     en.refresh(poly, 'ctl')
     assert en._S['monitor_window'] is None
@@ -2987,7 +2990,9 @@ def test_mode_switch_keeps_history_separate(accelerated_monitor, tmp_path, monke
     saved = sim_path.read_bytes()
     en.stop()  # Avoid background refresh threads during deterministic test.
     en.configure(poly, 'ctl', {'simulation': 'false', 'gateway_host': 'gateway', 'simulation_validity': 'true'})
-    monkeypatch.setattr(en, 'fetch_livedata', lambda host: {'lightning': [{'count': '0', 'timestamp': '--', 'distance': '--'}]})
+    monkeypatch.setattr(en, 'fetch_livedata', lambda host: {'lightning': [{'count': '0', 'timestamp': en.NO_STRIKE_DATE, 'date': en.NO_STRIKE_DATE, 'distance': '--.-'}]})
+    monkeypatch.setattr(en, 'fetch_sensors', lambda host: [])
+    monkeypatch.setattr(en, 'fetch_device_info', lambda host: {})
     en._S['started'] = True
     en.refresh(poly, 'ctl')
     live_path = tmp_path / en.PERSIST_LIVE_FILE
@@ -3082,3 +3087,327 @@ def test_high_volume_same_timestamp_increase_fails_closed(accelerated_monitor):
     en._S['sim_strike']['ts'] = int(en.time.time() + 30)
     advance(polls=3)
     assert drivers()['ERR'] == 0 and drivers()['TIME'] == 0.01
+
+
+# Live GW1100B firmware 2.4.6: payload shapes captured on 2026-12-20.
+def _captured_live_payload():
+    return {
+        'common_list': [
+            {'id': '0x02', 'val': '68.0', 'unit': 'F'},
+            {'id': '0x07', 'val': '52%'},
+            {'id': '0x0B', 'val': '0.00 mph'},
+            {'id': '0x0A', 'val': '315'},
+        ],
+        'lightning': [{
+            'distance': '3.7 mi', 'date': '2026-12-20T14:04:14',
+            'timestamp': '12/20/2026 14:04:14', 'count': '1', 'battery': '5',
+        }],
+    }
+
+
+def _captured_sensor_status(signal='4'):
+    return [
+        {'img': 'wh90', 'type': '48', 'id': '19324', 'batt': '5',
+         'signal': '4', 'idst': '1'},
+        {'img': 'wh57', 'type': '26', 'id': 'E7B8', 'batt': '5',
+         'rssi': '-37', 'signal': signal, 'idst': '1'},
+    ]
+
+
+def test_captured_live_strike_timestamp():
+    now = datetime(2026, 12, 20, 20, 13, 6, tzinfo=timezone.utc)
+    readings = en._normalize_live(
+        _captured_live_payload(), _captured_sensor_status(),
+        {'tz_name': 'America/Chicago', 'date': '2026-12-20T14:13'}, now)
+    expected = datetime(2026, 12, 20, 20, 4, 14, tzinfo=timezone.utc)
+    assert readings['strike_ts'] == expected.timestamp()
+    assert en.hours_since_epoch(readings['strike_ts'], now) == 0.14
+    assert readings['strike_count'] == 1
+    assert readings['strike_dist'] == (3.7, 'mi')
+    assert readings['live_signal'] == 4
+    assert readings['live_clock_ok']
+    assert not readings['strike_timestamp_invalid']
+
+
+@pytest.mark.parametrize('day,local,utc_hour', [
+    ('2026-07-01', '2026-07-01T14:04:14', 19),
+    ('2026-12-20', '2026-12-20T14:04:14', 20),
+])
+def test_live_timezone_summer_and_winter(day, local, utc_hour):
+    zone = en.ZoneInfo('America/Chicago')
+    date = datetime.fromisoformat(day)
+    expected = date.replace(hour=utc_hour, minute=4, second=14,
+                            tzinfo=timezone.utc).timestamp()
+    assert en._local_epoch(local, '%Y-%m-%dT%H:%M:%S', zone) == expected
+
+
+@pytest.mark.parametrize('local', ['2026-11-01T01:30:00', '2026-03-08T02:30:00'])
+def test_live_timezone_rejects_ambiguous_and_nonexistent_times(local):
+    assert en._local_epoch(local, '%Y-%m-%dT%H:%M:%S',
+                           en.ZoneInfo('America/Chicago')) is None
+
+
+@pytest.mark.parametrize('change', [
+    {'tz_name': ''}, {'tz_name': 'Not/AZone'}, {'date': '2026-12-20T13:00'},
+    {'date': '--'},
+])
+def test_live_bad_clock_or_timezone(change):
+    now = datetime(2026, 12, 20, 20, 13, 6, tzinfo=timezone.utc)
+    device = {'tz_name': 'America/Chicago', 'date': '2026-12-20T14:13'}
+    device.update(change)
+    readings = en._normalize_live(_captured_live_payload(),
+                                  _captured_sensor_status(), device, now)
+    assert not readings['live_clock_ok']
+    assert readings['strike_ts'] is None
+    assert readings['strike_timestamp_invalid']
+    assert readings['strike_count'] == 1
+
+
+def test_live_timestamp_mismatch_and_future():
+    now = datetime(2026, 12, 20, 20, 13, 6, tzinfo=timezone.utc)
+    device = {'tz_name': 'America/Chicago', 'date': '2026-12-20T14:13'}
+    raw = _captured_live_payload()
+    for fields in [
+        {'timestamp': '12/20/2026 14:04:15'},
+        {'date': '2026-12-20T14:14:00', 'timestamp': '12/20/2026 14:14:00'},
+        {'timestamp': 'garbage'},
+    ]:
+        raw = _captured_live_payload()
+        raw['lightning'][0].update(fields)
+        readings = en._normalize_live(raw, _captured_sensor_status(), device, now)
+        assert readings['strike_ts'] is None
+        assert readings['strike_timestamp_invalid']
+
+
+@pytest.mark.parametrize('signal,expected', [
+    ('4', 4), ('3', 3), ('2', 2), ('1', 1), ('0', 0),
+    ('--', None), ('9', None), (None, None), ('3.1', None),
+])
+def test_live_sensor_signal(signal, expected):
+    assert en._wh57_signal(_captured_sensor_status(signal)) == expected
+
+
+def test_live_sensor_registration_validation():
+    sensors = _captured_sensor_status()
+    assert en._wh57_signal(sensors[:1]) is None
+    assert en._wh57_signal(sensors + sensors[1:]) is None
+    for key, value in [('id', 'FFFFFFFF'), ('id', 'FFFFFFFE'),
+                       ('id', ''), ('idst', '0'), ('type', '99')]:
+        sensors = _captured_sensor_status()
+        sensors[1][key] = value
+        assert en._wh57_signal(sensors) is None
+
+
+def test_live_status_endpoint_paths(monkeypatch):
+    calls = []
+    def open_url(url, timeout=None):
+        calls.append((url, timeout))
+        payload = (_captured_sensor_status() if '?page=1' in url
+                   else {'tz_name': 'America/Chicago'})
+        return FakeResp(json.dumps(payload).encode())
+    monkeypatch.setattr(en.urllib.request, 'urlopen', open_url)
+    assert en.fetch_sensors('gateway')[1]['id'] == 'E7B8'
+    assert en.fetch_device_info('gateway')['tz_name'] == 'America/Chicago'
+    assert calls == [
+        ('http://gateway/get_sensors_info?page=1', en.TIMEOUT),
+        ('http://gateway/get_device_info', en.TIMEOUT),
+    ]
+
+
+@pytest.fixture
+def live_monitor(tmp_path, monkeypatch):
+    reset()
+    clock = [datetime(2026, 12, 20, 20, 13, 6, tzinfo=timezone.utc).timestamp(), 100.0]
+    class ClockDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromtimestamp(clock[0], tz)
+    monkeypatch.setattr(en, 'datetime', ClockDateTime)
+    monkeypatch.setattr(en.time, 'time', lambda: clock[0])
+    monkeypatch.setattr(en.time, 'monotonic', lambda: clock[1])
+    raw = _captured_live_payload()
+    sensors = _captured_sensor_status()
+    def device_info(host):
+        return {'tz_name': 'America/Chicago', 'date':
+                datetime.fromtimestamp(clock[0], en.ZoneInfo('America/Chicago'))
+                .strftime('%Y-%m-%dT%H:%M')}
+    monkeypatch.setattr(en, 'fetch_livedata', lambda host: raw)
+    monkeypatch.setattr(en, 'fetch_sensors', lambda host: sensors)
+    monkeypatch.setattr(en, 'fetch_device_info', device_info)
+    en._S.update(persist_dir=str(tmp_path), started=True, simulate=False, host='gateway')
+    poly = FakePoly()
+    def poll(seconds=30):
+        clock[0] += seconds
+        clock[1] += seconds
+        en.refresh(poly, 'ctl')
+        return {d['driver']: d['value'] for d in en._S['nodes']['wh57'].drivers}
+    yield poly, raw, sensors, poll
+    reset()
+
+
+def test_live_monitor_retains_strike_and_resets_continuity(live_monitor, tmp_path):
+    poly, raw, sensors, poll = live_monitor
+    initial = poll(0)
+    assert initial == {'ST': 1, 'ERR': 1, 'PULSCNT': 1,
+                       'DISTANC': 3.7, 'DUR': 0.14, 'TIME': 0}
+    assert poll(60)['ERR'] == 0
+    assert poll()['TIME'] == 0.02
+    for signal in ('3', '2', '1', '0', '--'):
+        sensors[1]['signal'] = signal
+        state = poll()
+        assert state['ST'] == int(signal in ('3', '2', '1'))
+        assert state['ERR'] == 1 and state['TIME'] == 0
+        assert state['PULSCNT'] == 1 and state['DISTANC'] == 3.7
+        assert state['DUR'] >= initial['DUR']
+    # Reboot with the WH57 disconnected: livedata lacks the lightning section.
+    strike = raw.pop('lightning')
+    state = poll()
+    assert state['ST'] == 0 and state['ERR'] == 1
+    assert state['PULSCNT'] == 1 and state['DISTANC'] == 3.7
+    history = json.loads((tmp_path / en.PERSIST_LIVE_FILE).read_text())
+    assert history['last_strike_count'] == 1
+    assert history['last_strike_distance_uom'] == 116
+    raw['lightning'] = strike
+    for signal in ('1', '2', '3'):
+        sensors[1]['signal'] = signal
+        state = poll()
+        assert state['ST'] == 1 and state['ERR'] == 1 and state['TIME'] == 0
+    sensors[1]['signal'] = '4'
+    assert poll()['TIME'] == 0
+    state = poll(60)
+    assert state['ERR'] == 0 and state['TIME'] == 0.01
+    assert state['PULSCNT'] == 1
+
+
+def test_live_initial_no_strike_clears_restored_simulation_values(live_monitor):
+    poly, raw, sensors, poll = live_monitor
+    raw['lightning'][0].update(count='0', date=en.NO_STRIKE_DATE,
+                               timestamp=en.NO_STRIKE_DATE, distance='--.-')
+    poly.db_getNodeDrivers = lambda address: [
+        {'driver': 'PULSCNT', 'value': 7, 'uom': 56},
+        {'driver': 'DISTANC', 'value': 12, 'uom': 83},
+        {'driver': 'DUR', 'value': 107.79, 'uom': 20},
+        {'driver': 'TIME', 'value': 5, 'uom': 20},
+        {'driver': 'ERR', 'value': 0, 'uom': 25},
+    ] if address == 'wh57' else []
+    state = poll(0)
+    assert state == {'ST': 1, 'ERR': 1, 'PULSCNT': 0, 'DISTANC': 0,
+                     'DUR': 0, 'TIME': 0}
+    state = poll(60)
+    assert state['ERR'] == 1 and state['TIME'] == 0.01
+    assert en._S['lightning_history']['last_strike_ts'] is None
+
+
+def test_live_new_strike_and_daily_reset(live_monitor):
+    poly, raw, sensors, poll = live_monitor
+    poll(0)
+    assert poll(60)['ERR'] == 0
+    # A new timestamp can be a new strike even if the reported count is unchanged.
+    now = en.datetime.now(en.ZoneInfo('America/Chicago'))
+    raw['lightning'][0].update(date=now.strftime('%Y-%m-%dT%H:%M:%S'),
+                               timestamp=now.strftime('%m/%d/%Y %H:%M:%S'),
+                               distance='5.0 km')
+    poly.messages.clear()
+    state = poll(0)
+    assert state['DUR'] == 0 and state['PULSCNT'] == 1
+    assert state['DISTANC'] == 5.0 and state['ERR'] == 0
+    reports = [(d['driver'], str(d['value'])) for msg, topic in poly.messages
+               if topic == 'status' for d in msg.get('set', []) if d.get('address') == 'wh57']
+    assert reports[0] == ('ERR', '1') and reports[-1] == ('ERR', '0')
+    raw['lightning'][0]['count'] = '0'
+    state = poll(60)
+    assert state['PULSCNT'] == 0 and state['DUR'] == 0.01
+    assert state['ERR'] == 0
+    # A count increase without an updated timestamp cannot authorize restart.
+    raw['lightning'][0]['count'] = '1'
+    state = poll()
+    assert state['PULSCNT'] == 1 and state['ERR'] == 1 and state['TIME'] == 0
+
+
+@pytest.mark.parametrize('endpoint', ['fetch_sensors', 'fetch_device_info'])
+def test_live_auxiliary_failure_does_not_stop_weather(live_monitor, monkeypatch, endpoint):
+    _, _, _, poll = live_monitor
+    poll(0)
+    assert poll(60)['ERR'] == 0
+    def fail(host):
+        raise en.NetError('unavailable')
+    monkeypatch.setattr(en, endpoint, fail)
+    state = poll()
+    assert state['ERR'] == 1 and state['TIME'] == 0
+    assert state['PULSCNT'] == 1 and state['DISTANC'] == 3.7
+    assert en._S['nodes']['gw'].getDriver('ST') == 1
+    assert en._S['nodes']['ws90'].getDriver('ST') == 1
+
+
+def test_live_network_failure_and_recovery(live_monitor, monkeypatch):
+    _, _, _, poll = live_monitor
+    poll(0)
+    assert poll(60)['ERR'] == 0
+    def fail(host):
+        raise en.NetError('unavailable')
+    with monkeypatch.context() as m:
+        m.setattr(en, 'fetch_livedata', fail)
+        state = poll()
+        assert state['ERR'] == 1 and state['TIME'] == 0 and state['ST'] == 0
+        assert state['PULSCNT'] == 1
+    state = poll()
+    assert state['ERR'] == 1 and state['TIME'] == 0 and state['ST'] == 1
+    assert poll(60)['ERR'] == 0
+
+
+def test_live_process_restart_restores_history_not_continuity(live_monitor, tmp_path):
+    _, raw, sensors, poll = live_monitor
+    poll(0)
+    assert poll(60)['ERR'] == 0
+    en.stop()
+    reset()
+    en._S.update(persist_dir=str(tmp_path), started=True, simulate=False, host='gateway')
+    sensors[1]['signal'] = '--'
+    raw.pop('lightning')
+    state = poll()
+    assert state['ST'] == 0 and state['ERR'] == 1 and state['TIME'] == 0
+    assert state['PULSCNT'] == 1 and state['DISTANC'] == 3.7
+    assert state['DUR'] > 0.14
+
+
+def test_live_missing_lightning_section_with_signal_four(live_monitor):
+    _, raw, _, poll = live_monitor
+    poll(0)
+    assert poll(60)['ERR'] == 0
+    raw.pop('lightning')
+    state = poll()
+    assert state['ST'] == 1  # RF status still reports a registered receiver.
+    assert state['ERR'] == 1 and state['TIME'] == 0
+    assert state['PULSCNT'] == 1 and state['DISTANC'] == 3.7
+
+
+def test_live_new_strike_during_persistence_failure(live_monitor, monkeypatch):
+    _, raw, _, poll = live_monitor
+    poll(0)
+    assert poll(60)['ERR'] == 0
+    now = en.datetime.now(en.ZoneInfo('America/Chicago'))
+    raw['lightning'][0].update(count='2', date=now.strftime('%Y-%m-%dT%H:%M:%S'),
+                               timestamp=now.strftime('%m/%d/%Y %H:%M:%S'))
+    with monkeypatch.context() as m:
+        m.setattr(en, '_atomic_write_json', lambda *args: False)
+        state = poll(0)
+        assert state['PULSCNT'] == 2 and state['DUR'] == 0
+        assert state['ERR'] == 1 and state['TIME'] == 0
+        assert en._S['pending_strike']['last_strike_count'] == 2
+    assert poll()['ERR'] == 1
+    state = poll(60)
+    assert state['ERR'] == 0 and state['TIME'] == 0.01
+    assert en._S['lightning_history']['last_strike_count'] == 2
+
+
+def test_live_signal_persistence_and_six_hour_monitoring_boundary(live_monitor):
+    _, _, _, poll = live_monitor
+    poll(0)
+    for _ in range(719):
+        state = poll()
+    assert state['ERR'] == 0 and state['TIME'] == 5.99
+    assert state['DUR'] >= 6
+    assert poll()['TIME'] == 6
+    # A missed polling interval must interrupt continuity.
+    state = poll(100)
+    assert state['TIME'] == 0 and state['ERR'] == 1

@@ -4,10 +4,9 @@ Talks to a GW1100-class gateway over its local HTTP/JSON interface
 (GET http://<host>/get_livedata_info). Until hardware is connected the plugin
 runs against a deterministic simulation.
 
-IMPORTANT: the JSON layout parsed here (common_list item ids and the
-'lightning' list) is an UNVERIFIED best guess for the WS90 and WH57; it has not
-been checked against a real gateway. normalize() reads defensively, and the
-first real reply is logged so the parser can be corrected.
+The local JSON format is based on captures from a GW1100B (firmware 2.4.6).
+Lightning timestamps are local to the gateway; sensor communication status
+is read separately because livedata can retain old lightning measurements.
 
 Every class in this module must be a device Node (the generator requires it),
 so the client and simulation are plain functions with module-level state.
@@ -27,6 +26,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import udi_interface
 from udi_interface import Node
@@ -34,10 +34,15 @@ from udi_interface import Node
 LOGGER = udi_interface.LOGGER
 
 TIMEOUT = 10
-# Provisional simulation policy for the 30-second short poll.
+# Monitoring policy for the 30-second short poll.
 MAX_MONITOR_GAP = 90.0
 MAX_CLOCK_DRIFT = 5.0
 LIVEDATA_PATH = '/get_livedata_info'
+SENSORS_PATH = '/get_sensors_info?page=1'
+DEVICE_PATH = '/get_device_info'
+MAX_GATEWAY_CLOCK_SKEW = 120.0
+LIVE_NOTICE_KEY = 'ecowitt_live'
+NO_STRIKE_DATE = '--/--/---- --:--:--'
 NOTICE_KEY = 'ecowitt'
 CONFIG_NOTICE_KEY = 'ecowitt_config'
 SIM_NOTICE_KEY = 'ecowitt_sim'
@@ -55,7 +60,7 @@ UNIT_TABLES = {
     'dist': {'km': 83, 'mi': 116, 'mile': 116, 'miles': 116},
 }
 
-# common_list item id (lower case) -> reading key.  UNVERIFIED against real hardware.
+# common_list item id (lower case) -> reading key (confirmed on GW1100B).
 ITEM_IDS = {'0x02': 'temp', '0x07': 'hum', '0x0a': 'wdir', '0x0b': 'wspeed'}
 
 # Simulated strike distances (km), cycled by each Simulate Lightning Strike press.
@@ -78,6 +83,7 @@ _S = {
     'pending_strike': None,
     'monitor_window': None,
     'simulation_validity': False,
+    'live_display_initialized': False,
     'refresh_lock': threading.Lock(),
 }
 
@@ -571,7 +577,7 @@ def inject_sim_strike(now=None):
         return True
 
 def sim_livedata():
-    """Deterministic fake /get_livedata_info reply. Shape is an UNVERIFIED guess."""
+    """Deterministic fake /get_livedata_info reply with Unix timestamps."""
     t = _S['tick']
     temp = round(60 + 15 * math.sin(t / 30.0), 1)
     hum = int(55 + 20 * math.cos(t / 40.0))
@@ -598,9 +604,9 @@ def sim_livedata():
 # gateway client and parser
 # --------------------------------------------------------------------------
 
-def fetch_livedata(host):
-    """GET http://<host>/get_livedata_info and return the decoded JSON object."""
-    url = 'http://%s%s' % (host, LIVEDATA_PATH)
+def _fetch_json(host, path, expected_type):
+    """Read one gateway endpoint and verify its top-level JSON type."""
+    url = 'http://%s%s' % (host, path)
     try:
         with urllib.request.urlopen(url, timeout=TIMEOUT) as resp:
             body = resp.read().decode('utf-8', 'replace')
@@ -610,9 +616,119 @@ def fetch_livedata(host):
         data = json.loads(body)
     except ValueError as ex:
         raise NetError('bad JSON from %s: %s' % (url, ex))
-    if not isinstance(data, dict):
-        raise NetError('unexpected reply from %s (not a JSON object)' % url)
+    if not isinstance(data, expected_type):
+        raise NetError('unexpected reply type from %s' % url)
     return data
+
+
+def fetch_livedata(host):
+    return _fetch_json(host, LIVEDATA_PATH, dict)
+
+
+def fetch_sensors(host):
+    return _fetch_json(host, SENSORS_PATH, list)
+
+
+def fetch_device_info(host):
+    return _fetch_json(host, DEVICE_PATH, dict)
+
+
+def _local_epoch(value, fmt, zone):
+    """Convert an unambiguous gateway-local time to UTC epoch seconds."""
+    if not isinstance(value, str) or zone is None:
+        return None
+    try:
+        local = datetime.strptime(value, fmt)
+        # Reject nonexistent or ambiguous local times during DST transitions.
+        candidates = set()
+        for fold in (0, 1):
+            aware = local.replace(tzinfo=zone, fold=fold)
+            stamp = aware.timestamp()
+            if datetime.fromtimestamp(stamp, zone).replace(tzinfo=None) == local:
+                candidates.add(stamp)
+        return candidates.pop() if len(candidates) == 1 else None
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def _gateway_zone(device, now):
+    """Use the gateway's named timezone; reject an untrustworthy clock."""
+    name = device.get('tz_name')
+    if not isinstance(name, str) or not name:
+        return None
+    try:
+        zone = ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError, OSError):
+        return None
+    stamp = _local_epoch(device.get('date'), '%Y-%m-%dT%H:%M', zone)
+    if stamp is None or abs(now.timestamp() - stamp) > MAX_GATEWAY_CLOCK_SKEW:
+        return None
+    return zone
+
+
+def _wh57_signal(sensors):
+    """Return 0–4 for a registered WH57, or None for unavailable status."""
+    matches = [s for s in sensors if isinstance(s, dict)
+               and s.get('img') == 'wh57' and str(s.get('type')) == '26']
+    if len(matches) != 1:
+        return None
+    sensor = matches[0]
+    sensor_id = str(sensor.get('id', '')).upper()
+    if (not re.fullmatch(r'[0-9A-F]+', sensor_id)
+            or sensor_id in ('0', 'FFFFFFFF', 'FFFFFFFE')
+            or str(sensor.get('idst')) != '1'):
+        return None
+    signal = _parse_count(sensor.get('signal'))
+    return signal if signal in (0, 1, 2, 3, 4) else None
+
+
+def _normalize_live(raw, sensors, device, now=None):
+    """Translate the captured local HTTP payload, independently of RF status."""
+    now = now or datetime.now(timezone.utc)
+    readings = normalize(raw)
+    readings['live_signal'] = _wh57_signal(sensors)
+    zone = _gateway_zone(device, now)
+    readings['live_clock_ok'] = zone is not None
+    lightning = raw.get('lightning')
+    if isinstance(lightning, list):
+        lightning = lightning[0] if len(lightning) == 1 else None
+    if not isinstance(lightning, dict):
+        readings.update(has_wh57=False, strike_count=None,
+                        strike_dist=None, strike_ts=None,
+                        strike_timestamp_invalid=True)
+        return readings
+    date, timestamp = lightning.get('date'), lightning.get('timestamp')
+    # Live firmware uses two local-time representations of the same strike.
+    # Numeric Unix epochs remain supported in simulation, not assumed here.
+    first = _local_epoch(date, '%Y-%m-%dT%H:%M:%S', zone)
+    second = _local_epoch(timestamp, '%m/%d/%Y %H:%M:%S', zone)
+    stamp = first if first is not None and first == second else None
+    no_strike = date == timestamp == NO_STRIKE_DATE
+    readings['strike_ts'] = _normalize_epoch(stamp, now)
+    readings['strike_timestamp_invalid'] = (
+        readings['strike_ts'] is None and not no_strike
+    )
+    return readings
+
+
+def _read_live_status(poly, raw):
+    """Read auxiliary endpoints independently; weather survives either failure."""
+    sensors, device = [], {}
+    try:
+        sensors = fetch_sensors(_S['host'])
+    except NetError as ex:
+        LOGGER.warning('Ecowitt sensor status unavailable: %s', ex)
+    try:
+        device = fetch_device_info(_S['host'])
+    except NetError as ex:
+        LOGGER.warning('Ecowitt device info unavailable: %s', ex)
+    readings = _normalize_live(raw, sensors, device)
+    if readings['live_signal'] != 4 or not readings['live_clock_ok']:
+        _notice(poly, LIVE_NOTICE_KEY,
+                'WH57 monitoring not fully available: require signal 4 and a valid gateway clock.')
+    else:
+        _notice(poly, LIVE_NOTICE_KEY)
+    return readings
 
 
 def _parse_count(value):
@@ -821,6 +937,8 @@ def configure(poly, primary, params):
             _S['pending_strike'] = None
             _S['history_dirty'] = False
             _S['persist_ok'] = False
+            _S['live_display_initialized'] = False
+            _notice(poly, LIVE_NOTICE_KEY)
             _notice(poly, NOTICE_KEY)
 
     if is_simulating():
@@ -842,6 +960,7 @@ def configure(poly, primary, params):
 def start(poly, primary, persist_dir=None):
     with _S['refresh_lock']:
         _S['persist_dir'] = persist_dir
+        _S['live_display_initialized'] = False
         _S['lightning_history'] = None
         _S['persist_ok'] = False
         mark_offline()
@@ -870,10 +989,10 @@ def _reset_monitoring_continuity():
         _S['history_dirty'] = True
 
 def _monitor_sample(wall=None, monotonic=None):
-    """Advance a runtime-only simulated monitoring window after a successful poll.
+    """Advance a runtime-only monitoring window after a qualifying poll.
 
-    Never infer live sensor freshness from gateway HTTP success. Monotonic time
-    measures elapsed duration; wall time is checked for discontinuities.
+    The caller determines health; monotonic time measures elapsed duration
+    and wall time is checked for discontinuities.
     """
     wall = time.time() if wall is None else wall
     monotonic = time.monotonic() if monotonic is None else monotonic
@@ -917,7 +1036,9 @@ def mark_offline():
 def _ensure_nodes(poly, primary, readings):
     """Create any node whose hardware appears in the readings; return {role: node}."""
     for role, address, name, cls, present in NODE_SPECS:
-        if role in _S['nodes'] or not present(readings):
+        if role in _S['nodes']:
+            continue
+        if not present(readings) and not (role == 'wh57' and not is_simulating()):
             continue
 
         node = cls(poly, primary, poly.getValidAddress(address), poly.getValidName(name))
@@ -940,6 +1061,61 @@ def _ensure_nodes(poly, primary, readings):
         LOGGER.info('Added %s node %s (%s)', cls.id, address, name)
 
     return _S['nodes']
+
+def _update_live_wh57(node, readings, lightning_saved):
+    """Publish retained real strike evidence and qualify live monitoring separately."""
+    history = _S['lightning_history'] or {}
+    pending = _S['pending_strike'] or {}
+    latest = max((history, pending), key=lambda h: h.get('last_strike_ts') or 0)
+    raw_stamp = _normalize_epoch(readings.get('strike_ts'))
+    saved_stamp = latest.get('last_strike_ts')
+    stamp = max(raw_stamp or 0, saved_stamp or 0) or None
+    count = readings.get('strike_count')
+    signal = readings['live_signal']
+    healthy = (signal == 4 and readings['live_clock_ok']
+               and readings.get('has_wh57') and lightning_saved
+               and _S['persist_ok'] and _S['pending_strike'] is None)
+    hours = _monitor_sample() if healthy else 0
+    if not healthy:
+        _reset_monitoring_continuity()
+    valid = healthy and hours > 0 and raw_stamp is not None and raw_stamp == saved_stamp
+    if not valid:
+        node.setDriver('ERR', 1)
+
+    # Count is the gateway's daily count; a reset is not necessarily a strike.
+    # If missing, keep retained data. Clear inherited simulation/database values
+    # on the first live update only, when no genuine value is available.
+    first = not _S['live_display_initialized']
+    if count is None:
+        count = latest.get('last_strike_count')
+    if count is not None or first:
+        node.setDriver('PULSCNT', count if count is not None else 0)
+
+    distance = None
+    distance_uom = None
+    if raw_stamp is not None and raw_stamp == stamp:
+        reading = readings.get('strike_dist')
+        if reading and reading[0] >= 0:
+            distance_uom = uom_for('dist', reading[1])
+            if distance_uom is not None:
+                distance = reading[0]
+    if distance is None and saved_stamp is not None and saved_stamp == stamp:
+        distance = latest.get('last_strike_distance')
+        distance_uom = latest.get('last_strike_distance_uom')
+    if distance is not None:
+        node.setDriver('DISTANC', round(distance, 2), uom=distance_uom)
+    elif first or (raw_stamp is not None and raw_stamp == stamp):
+        node.setDriver('DISTANC', 0, uom=83)
+
+    age = hours_since_epoch(stamp)
+    if age is not None or first:
+        node.setDriver('DUR', min(age, 100000) if age is not None else 0)
+    node.setDriver('ST', 1 if signal in (1, 2, 3, 4) else 0)
+    node.setDriver('TIME', hours)
+    if valid:
+        node.setDriver('ERR', 0)
+    _S['live_display_initialized'] = True
+
 
 def refresh(poly, primary):
     """Read the gateway (or the simulation) once and update every node."""
@@ -992,13 +1168,15 @@ def refresh(poly, primary):
         except NetError as ex:
             _S['net_fail'] += 1
             LOGGER.warning('Ecowitt gateway problem (%d): %s', _S['net_fail'], ex)
+            if not is_simulating():
+                _ensure_nodes(poly, primary, {})
             mark_offline()
             if _S['net_fail'] >= 3:
                 _notice(poly, NOTICE_KEY, 'Cannot reach the Ecowitt gateway at %s; will keep retrying.' % _S['host'])
             return
         _S['net_fail'] = 0
         _notice(poly, NOTICE_KEY)
-        readings = normalize(raw)
+        readings = normalize(raw) if is_simulating() else _read_live_status(poly, raw)
 
         # Revoke validity before publishing a changed strike observation.
         prior = _S['lightning_history'] or {}
@@ -1047,6 +1225,9 @@ def refresh(poly, primary):
 
         for role, node in nodes.items():
             try:
+                if role == 'wh57' and not is_simulating():
+                    _update_live_wh57(node, readings, lightning_saved)
+                    continue
                 if role == 'wh57':
                     # Revoke validity before any measurement publication in opt-in tests.
                     if _S['simulation_validity']:
@@ -1061,8 +1242,7 @@ def refresh(poly, primary):
                         readings = dict(readings, strike_ts=latest, strike_dist=None)
                 node.update(readings)
                 if role == 'wh57':
-                    # Only the synthetic source has established freshness today.
-                    # Keep ERR invalid until end-to-end validity is tested.
+                    # Simulation validity remains explicitly opt-in.
                     if (is_simulating() and lightning_saved and _S['persist_ok']
                             and readings.get('has_wh57')):
                         hours = _monitor_sample()

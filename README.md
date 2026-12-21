@@ -2,14 +2,14 @@
 
 Reads an **Ecowitt GW1100** gateway with a **WS90** weather sensor and a **WH57** lightning detector over the gateway's **local HTTP/JSON API**. No cloud account.
 
-**Status: development (0.1.0).** Persistent lightning history and continuous monitoring have been tested in simulation. Live sensor freshness and IoX runtime behavior remain unverified.
+**Status: development (0.1.0).** Live parsing and monitoring use captures from a GW1100B running firmware 2.4.6. The live implementation has automated regression tests; deployment and end-to-end testing with real hardware are still required.
 
 ## Settings
 
 * **simulation** - `true` (default) runs the built-in simulated station; `false` reads the real gateway.
 * **gateway_host** - IP address or hostname of the GW1100 (used when simulation is `false`).
 
-* **simulation_validity** - `false` (default) keeps monitoring Invalid; `true` permits Valid status only in simulation after verification conditions are met. Use only with isolated test loads.
+* **simulation_validity** - `false` (default) keeps simulated monitoring Invalid; `true` permits Valid status in simulation after verification conditions are met. Ignored in live mode. Use only with isolated test loads.
 
 A notice banner is shown whenever the plugin is simulating. If `simulation` is `false` but `gateway_host` is empty, polling is unavailable; there is no simulation fallback. Invalid simulation settings also disable polling.
 
@@ -23,12 +23,12 @@ A notice banner is shown whenever the plugin is simulating. If `simulation` is `
 
 Hours Since Last Strike appears in the program editor as **Duration**, to two decimals. The **Simulate Lightning Strike** controller button adds a fake strike in simulation mode (distances cycle 5, 12, 20, 8) so lightning programs can be tested.
 
-## What is and is not verified
+## Local gateway interface
 
-* The gateway's local interface is an HTTP GET on `/get_livedata_info` returning JSON (also `get_sensors_info`, `get_version`). It is not an officially documented stable API in all firmware versions and may change.
-* The WH57 field names `lightning`, `lightning_num` and `lightning_time` come from community material about the gateway's push protocol; the WS90 reports rain with a `_piezo` suffix there.
-* **The exact JSON layout of `/get_livedata_info` for the WS90 and WH57 has not been confirmed against a real gateway.** The simulated payload and the parser are a best guess: the `common_list` item ids (`0x02` outdoor temperature, `0x07` outdoor humidity, `0x0A` wind direction, `0x0B` wind speed) and a `lightning` list with `distance`, `count` and `timestamp` fields. The parser reads defensively and logs the first real reply (INFO) so it can be reconciled when the hardware arrives.
-* The outdoor readings are labelled WS90 because that is the hardware expected; the plugin does not yet check `get_sensors_info` to confirm which outdoor sensor array is paired.
+* `/get_livedata_info` provides WS90 measurements and the WH57 count, distance and local strike date/time.
+* `/get_sensors_info?page=1` provides the registered WH57 communication score (signal, 0–4). The gateway can retain lightning measurements, battery and RSSI after sensor communication stops.
+* `/get_device_info` provides the gateway timezone (`tz_name`) and current local date/time. The plugin uses the named timezone to convert the strike timestamp to UTC, checks the two reported timestamp formats agree, and rejects future, ambiguous or nonexistent timestamps and gateway clocks differing by more than 120 seconds (the gateway reports its clock to minute precision).
+* The outdoor readings are labelled WS90; other outdoor arrays are not identified or supported here. Gateway firmware other than the captured version has not been verified.
 
 ## Not yet included
 
@@ -36,17 +36,21 @@ Rain (piezo), solar radiation, UV, pressure, dew point, feels like, gust, batter
 
 ## Property ids and programs
 
-IoX loads programs before plugins start. Standard IDs are used: `CLITEMP`, `CLIHUM`, `SPEED`, `WINDDIR`, `PULSCNT`, `DISTANC`, `DUR`, `TIME`, and `ERR`. Reboot compatibility and actual program evaluation must still be verified on eisy.
+IoX loads programs before plugins start. Standard IDs are used: `CLITEMP`, `CLIHUM`, `SPEED`, `WINDDIR`, `PULSCNT`, `DISTANC`, `DUR`, `TIME`, and `ERR`. These IDs have been checked in simulation on eisy, including reboot. Live program evaluation still needs hardware testing.
 
 ## Lightning monitoring and persistence
 
-* `DUR`: hours since the latest retained strike evidence, truncated to two decimals. Unknown history does not authorize restart.
-* `TIME`: uninterrupted simulated monitoring hours, measured using a monotonic clock. A new strike does not itself reset continuity.
-* `ERR`: 0 = Valid, 1 = Invalid. Live monitoring remains Invalid until actual sensor freshness can be verified. Simulation validity is opt-in and requires known accepted strike history, successful persistence, positive continuous monitoring time and completed measurement updates.
-* Polling is normally every 30 seconds. A gap over 90 seconds or clock discrepancy over 5 seconds interrupts continuity. Continuity is not restored across process restarts.
+* `DUR`: hours since the latest retained strike evidence, truncated to two decimals. When no strike time is known, the initial display is zero and monitoring remains Invalid. A retained strike time can still be displayed during a communication interruption.
+* `PULSCNT`: daily count as supplied by the gateway. A decrease can be a daily reset. A newer strike timestamp can occur with an unchanged daily count. A missing lightning section does not erase the retained count or timestamp.
+* `TIME`: uninterrupted qualifying monitoring hours, measured with a monotonic clock. A new strike does not itself reset continuity.
+* `ERR`: 0 = Valid, 1 = Invalid. In live mode, Valid requires a registered WH57 with signal 4, a trustworthy gateway clock, a known matching strike time, accepted persisted history and positive uninterrupted monitoring time. Simulation validity remains explicitly opt-in.
+* Live WH57 Sensor Status is Online when its communication score is 1–4; 0, missing, or unknown is Offline. A score of 1–3 is not sufficient for Valid monitoring. Signal is a gateway communication score, not a direct timestamp of the last received RF packet. It may take minutes to detect loss of communication.
+* Polling is normally every 30 seconds. Invalid observations, network errors, a gap over 90 seconds or clock discrepancy over 5 seconds interrupt continuity. Continuity is not restored across process restarts.
 * History is stored under `persist/` in separate `lightning_live.json` and `lightning_simulation.json` files. Pending strike evidence retained in memory during storage failure cannot be guaranteed to survive a crash.
 
-IoX owns equipment control and the restart threshold. For isolated simulation testing, require both DUR and TIME to meet the chosen threshold, ERR Valid, an independent freshness watchdog and the automatic-shutdown flag. A stopped plugin cannot invalidate its own stale values. Do not connect simulated programs to real equipment or rely on this detector as sole lightning protection. Actual IoX message delivery, watchdog behavior and hardware freshness must be validated before live use.
+IoX owns equipment control and the restart threshold. The plugin does not contain a six-hour restart timer. For isolated testing, require both DUR and TIME to meet the chosen threshold, ERR Valid, the independent freshness watchdog, the automatic-shutdown flag and the manual restart-enable switch. A stopped plugin cannot invalidate its own stale values.
+
+Signal 4 and valid timestamps do not prove that every strike was detected or that monitoring is uninterrupted between polls. Continue testing with isolated loads only; do not rely on this detector as sole lightning protection. Real hardware and live IoX automation must be verified before use.
 
 ## Units
 
@@ -54,7 +58,7 @@ Supported units follow what the gateway reports. Measurements requiring a recogn
 
 ## Requirements
 
-None beyond the platform (the Python standard library is used for HTTP).
+The Python standard library is used for HTTP and timezone conversion. The Python environment must provide IANA timezone data (system zoneinfo or the tzdata package).
 
 ## License Notice
 
