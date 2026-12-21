@@ -150,6 +150,144 @@
           }
         }
       ]
+    },
+    {
+      "id": "ecw_press",
+      "ranges": [
+        {
+          "uom": "23",
+          "min": 0,
+          "max": 60,
+          "step": 0.01,
+          "prec": 2
+        },
+        {
+          "uom": "118",
+          "min": 0,
+          "max": 2000,
+          "step": 0.01,
+          "prec": 2
+        },
+        {
+          "uom": "117",
+          "min": 0,
+          "max": 2000,
+          "step": 0.01,
+          "prec": 2
+        },
+        {
+          "uom": "31",
+          "min": 0,
+          "max": 200,
+          "step": 0.01,
+          "prec": 2
+        },
+        {
+          "uom": "127",
+          "min": 0,
+          "max": 1500,
+          "step": 0.01,
+          "prec": 2
+        }
+      ]
+    },
+    {
+      "id": "ecw_battery",
+      "ranges": [
+        {
+          "uom": "114",
+          "min": -1,
+          "max": 6,
+          "step": 1,
+          "prec": 0
+        }
+      ]
+    },
+    {
+      "id": "ecw_signal",
+      "ranges": [
+        {
+          "uom": "114",
+          "min": -1,
+          "max": 4,
+          "step": 1,
+          "prec": 0
+        }
+      ]
+    },
+    {
+      "id": "ecw_vpd",
+      "ranges": [
+        {
+          "uom": "31",
+          "min": 0,
+          "max": 20,
+          "step": 0.001,
+          "prec": 3
+        }
+      ]
+    },
+    {
+      "id": "ecw_solar",
+      "ranges": [
+        {
+          "uom": "74",
+          "min": 0,
+          "max": 2500,
+          "step": 0.01,
+          "prec": 2
+        }
+      ]
+    },
+    {
+      "id": "ecw_uv",
+      "ranges": [
+        {
+          "uom": "71",
+          "min": 0,
+          "max": 15,
+          "step": 1,
+          "prec": 0
+        }
+      ]
+    },
+    {
+      "id": "ecw_rain",
+      "ranges": [
+        {
+          "uom": "105",
+          "min": 0,
+          "max": 10000,
+          "step": 0.01,
+          "prec": 2
+        },
+        {
+          "uom": "82",
+          "min": 0,
+          "max": 254000,
+          "step": 0.01,
+          "prec": 2
+        }
+      ]
+    },
+    {
+      "id": "ecw_rainrate",
+      "ranges": [
+        {
+          "uom": "24",
+          "min": 0,
+          "max": 100,
+          "step": 0.01,
+          "prec": 2
+        },
+        {
+          "uom": "46",
+          "min": 0,
+          "max": 2540,
+          "step": 0.01,
+          "prec": 2
+        }
+      ]
     }
   ],
   "nodedefs": [
@@ -191,6 +329,26 @@
           "id": "ST",
           "name": "Gateway Status",
           "editor": "ecw_online"
+        },
+        {
+          "id": "CLITEMP",
+          "name": "Indoor Temperature",
+          "editor": "ecw_temp"
+        },
+        {
+          "id": "CLIHUM",
+          "name": "Indoor Humidity",
+          "editor": "ecw_hum"
+        },
+        {
+          "id": "ATMPRES",
+          "name": "Absolute Pressure",
+          "editor": "ecw_press"
+        },
+        {
+          "id": "BARPRES",
+          "name": "Relative Pressure",
+          "editor": "ecw_press"
         }
       ],
       "cmds": {
@@ -230,6 +388,91 @@
           "id": "WINDDIR",
           "name": "Wind Direction",
           "editor": "ecw_wdir"
+        },
+        {
+          "id": "BATLVL",
+          "name": "Battery Level",
+          "editor": "ecw_battery"
+        },
+        {
+          "id": "RFSS",
+          "name": "Signal Level",
+          "editor": "ecw_signal"
+        },
+        {
+          "id": "GV0",
+          "name": "Feels Like",
+          "editor": "ecw_temp"
+        },
+        {
+          "id": "GV1",
+          "name": "VPD",
+          "editor": "ecw_vpd"
+        },
+        {
+          "id": "DEWPT",
+          "name": "Dew Point",
+          "editor": "ecw_temp"
+        },
+        {
+          "id": "GUST",
+          "name": "Gust Speed",
+          "editor": "ecw_speed"
+        },
+        {
+          "id": "GV2",
+          "name": "Day Wind Max",
+          "editor": "ecw_speed"
+        },
+        {
+          "id": "SOLRAD",
+          "name": "Solar Irradiance",
+          "editor": "ecw_solar"
+        },
+        {
+          "id": "UV",
+          "name": "UV Index",
+          "editor": "ecw_uv"
+        },
+        {
+          "id": "GV3",
+          "name": "10 Min Avg Wind Direction",
+          "editor": "ecw_wdir"
+        },
+        {
+          "id": "GV4",
+          "name": "Rain Event",
+          "editor": "ecw_rain"
+        },
+        {
+          "id": "RAINRT",
+          "name": "Rain Rate",
+          "editor": "ecw_rainrate"
+        },
+        {
+          "id": "GV5",
+          "name": "Rain 24 Hours",
+          "editor": "ecw_rain"
+        },
+        {
+          "id": "PRECIP",
+          "name": "Rain Day",
+          "editor": "ecw_rain"
+        },
+        {
+          "id": "GV6",
+          "name": "Rain Week",
+          "editor": "ecw_rain"
+        },
+        {
+          "id": "GV7",
+          "name": "Rain Month",
+          "editor": "ecw_rain"
+        },
+        {
+          "id": "GV8",
+          "name": "Rain Year",
+          "editor": "ecw_rain"
         }
       ],
       "cmds": {
@@ -274,6 +517,16 @@
           "id": "TIME",
           "name": "Continuous Monitoring Hours",
           "editor": "ecw_hours"
+        },
+        {
+          "id": "BATLVL",
+          "name": "Battery Level",
+          "editor": "ecw_battery"
+        },
+        {
+          "id": "RFSS",
+          "name": "Signal Level",
+          "editor": "ecw_signal"
         }
       ],
       "cmds": {

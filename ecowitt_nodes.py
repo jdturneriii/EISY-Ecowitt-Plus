@@ -41,6 +41,7 @@ LIVEDATA_PATH = '/get_livedata_info'
 SENSORS_PATH = '/get_sensors_info?page=1'
 DEVICE_PATH = '/get_device_info'
 MAX_GATEWAY_CLOCK_SKEW = 120.0
+DEFAULT_LIGHTNING_MIN_SIGNAL = 4
 LIVE_NOTICE_KEY = 'ecowitt_live'
 NO_STRIKE_DATE = '--/--/---- --:--:--'
 NOTICE_KEY = 'ecowitt'
@@ -58,10 +59,45 @@ UNIT_TABLES = {
     'temp': {'f': 17, 'c': 4},
     'speed': {'mph': 48, 'km/h': 32, 'kph': 32, 'kmh': 32, 'm/s': 40, 'mps': 40},
     'dist': {'km': 83, 'mi': 116, 'mile': 116, 'miles': 116},
+    'press': {'inhg': 23, 'hpa': 118, 'mb': 117, 'mbar': 117,
+              'kpa': 31, 'mmhg': 127},
+    'vpd': {'kpa': 31},
+    'solar': {'w/m2': 74, 'w/m²': 74, 'w/m^2': 74},
+    'uvi': {'': 71, 'index': 71, 'uvi': 71, 'uvindex': 71},
+    'rain': {'in': 105, 'mm': 82},
+    'rainrate': {'in/hr': 24, 'in/h': 24, 'in/hour': 24,
+                 'mm/hr': 46, 'mm/h': 46, 'mm/hour': 46},
 }
 
 # common_list item id (lower case) -> reading key (confirmed on GW1100B).
 ITEM_IDS = {'0x02': 'temp', '0x07': 'hum', '0x0a': 'wdir', '0x0b': 'wspeed'}
+
+# Extra WS90 fields are optional and do not affect the existing sensor
+# availability rule. Bare decimal IDs "3" and "5" are distinct from hex IDs.
+WS90_EXTRA_ITEMS = {
+    '3': ('feels_like', 'temp'),
+    '5': ('vpd', 'vpd'), '0x05': ('vpd', 'vpd'),
+    '0x03': ('dewpoint', 'temp'),
+    '0x0c': ('gust', 'speed'),
+    '0x19': ('max_wind', 'speed'),
+    '0x15': ('solar', 'solar'),
+    '0x17': ('uvi', 'uvi'),
+    '0x6d': ('avg_dir', 'dir'),
+}
+
+# Only consume the WS90 piezo section, never combine with a tipping bucket.
+# 0x7C is the 24-hour-total candidate from the captured payload/UI ordering;
+# compare with a nonzero live rain sample to verify that firmware mapping.
+WS90_RAIN_ITEMS = {
+    '0x0d': ('rain_event', 'rain'),
+    '0x0e': ('rain_rate', 'rainrate'),
+    '0x7c': ('rain_24h', 'rain'),
+    '0x10': ('rain_day', 'rain'),
+    '0x11': ('rain_week', 'rain'),
+    '0x12': ('rain_month', 'rain'),
+    '0x13': ('rain_year', 'rain'),
+}
+
 
 # Simulated strike distances (km), cycled by each Simulate Lightning Strike press.
 SIM_STRIKE_DISTANCES = (5, 12, 20, 8)
@@ -83,6 +119,7 @@ _S = {
     'pending_strike': None,
     'monitor_window': None,
     'simulation_validity': False,
+    'lightning_min_signal': DEFAULT_LIGHTNING_MIN_SIGNAL,
     'live_display_initialized': False,
     'refresh_lock': threading.Lock(),
 }
@@ -586,11 +623,33 @@ def sim_livedata():
     strike = _S['sim_strike']
     has_strike = strike['ts'] is not None
     return {
+        'wh25': [{
+            'intemp': '69.1', 'unit': 'F', 'inhumi': '52%',
+            'abs': '28.93 inHg', 'rel': '29.91 inHg',
+        }],
         'common_list': [
             {'id': '0x02', 'val': str(temp), 'unit': 'F'},
             {'id': '0x07', 'val': '%d%%' % hum},
             {'id': '0x0A', 'val': str(wdir)},
             {'id': '0x0B', 'val': '%s mph' % wspeed},
+            {'id': '3', 'val': str(temp), 'unit': 'F'},
+            {'id': '5', 'val': '1.231 kPa'},
+            {'id': '0x03', 'val': '45.9', 'unit': 'F'},
+            {'id': '0x0C', 'val': '%s mph' % (wspeed + 2)},
+            {'id': '0x19', 'val': '19.25 mph'},
+            {'id': '0x15', 'val': '8.37 W/m2'},
+            {'id': '0x17', 'val': '1'},
+            {'id': '0x6D', 'val': str((wdir + 45) % 360)},
+        ],
+        'piezoRain': [
+            {'id': 'srain_piezo', 'val': '0'},
+            {'id': '0x0D', 'val': '0.12 in'},
+            {'id': '0x0E', 'val': '0.00 in/Hr'},
+            {'id': '0x7C', 'val': '0.24 in'},
+            {'id': '0x10', 'val': '0.10 in'},
+            {'id': '0x11', 'val': '0.75 in'},
+            {'id': '0x12', 'val': '2.34 in'},
+            {'id': '0x13', 'val': '15.67 in', 'battery': '5'},
         ],
         'lightning': [{
             'distance': ('%s km' % strike['distance']) if has_strike and strike['distance'] is not None else '--',
@@ -666,10 +725,12 @@ def _gateway_zone(device, now):
     return zone
 
 
-def _wh57_signal(sensors):
-    """Return 0–4 for a registered WH57, or None for unavailable status."""
+def _registered_sensor(sensors, image, type_id):
+    """Find exactly one registered sensor of the expected model."""
+    if not isinstance(sensors, list):
+        return None
     matches = [s for s in sensors if isinstance(s, dict)
-               and s.get('img') == 'wh57' and str(s.get('type')) == '26']
+               and s.get('img') == image and str(s.get('type')) == type_id]
     if len(matches) != 1:
         return None
     sensor = matches[0]
@@ -678,15 +739,35 @@ def _wh57_signal(sensors):
             or sensor_id in ('0', 'FFFFFFFF', 'FFFFFFFE')
             or str(sensor.get('idst')) != '1'):
         return None
+    return sensor
+
+
+def _sensor_levels(sensors, image, type_id):
+    """Parse the native RF grade and battery code, without percent conversion."""
+    sensor = _registered_sensor(sensors, image, type_id)
+    if sensor is None:
+        return None, None
     signal = _parse_count(sensor.get('signal'))
-    return signal if signal in (0, 1, 2, 3, 4) else None
+    battery = _parse_count(sensor.get('batt'))
+    return (signal if signal in (0, 1, 2, 3, 4) else None,
+            battery if battery in (0, 1, 2, 3, 4, 5, 6) else None)
+
+
+def _wh57_signal(sensors):
+    """Return 0–4 for a registered WH57, or None for unavailable status."""
+    return _sensor_levels(sensors, 'wh57', '26')[0]
 
 
 def _normalize_live(raw, sensors, device, now=None):
     """Translate the captured local HTTP payload, independently of RF status."""
     now = now or datetime.now(timezone.utc)
     readings = normalize(raw)
-    readings['live_signal'] = _wh57_signal(sensors)
+    readings['ws90_signal'], readings['ws90_battery'] = _sensor_levels(
+        sensors, 'wh90', '48')
+    readings['wh57_signal'], readings['wh57_battery'] = _sensor_levels(
+        sensors, 'wh57', '26')
+    # The same native signal grade still drives the existing monitoring checks.
+    readings['live_signal'] = readings['wh57_signal']
     zone = _gateway_zone(device, now)
     readings['live_clock_ok'] = zone is not None
     lightning = raw.get('lightning')
@@ -711,6 +792,14 @@ def _normalize_live(raw, sensors, device, now=None):
     return readings
 
 
+def _signal_meets_minimum(signal):
+    """Require a registered, positive native signal grade meeting policy."""
+    minimum = _S['lightning_min_signal']
+    return (type(minimum) is int and minimum in (1, 2, 3, 4)
+            and type(signal) is int and signal in (1, 2, 3, 4)
+            and signal >= minimum)
+
+
 def _read_live_status(poly, raw):
     """Read auxiliary endpoints independently; weather survives either failure."""
     sensors, device = [], {}
@@ -723,9 +812,12 @@ def _read_live_status(poly, raw):
     except NetError as ex:
         LOGGER.warning('Ecowitt device info unavailable: %s', ex)
     readings = _normalize_live(raw, sensors, device)
-    if readings['live_signal'] != 4 or not readings['live_clock_ok']:
+    if not _signal_meets_minimum(readings['live_signal']) or not readings['live_clock_ok']:
+        minimum = _S['lightning_min_signal']
+        detail = ('configure lightning_min_signal (1–4)' if minimum is None
+                  else f'require signal {minimum} or higher')
         _notice(poly, LIVE_NOTICE_KEY,
-                'WH57 monitoring not fully available: require signal 4 and a valid gateway clock.')
+                f'WH57 monitoring not fully available: {detail} and a valid gateway clock.')
     else:
         _notice(poly, LIVE_NOTICE_KEY)
     return readings
@@ -745,11 +837,62 @@ def _parse_count(value):
         return None
 
 
+def _extra_ws90_reading(entry, kind):
+    """Validate optional weather measurements without confusing units or IDs."""
+    value, inline_unit = parse_reading(entry.get('val'))
+    if value is None:
+        return None
+    explicit_unit = entry.get('unit')
+    if explicit_unit is not None and not isinstance(explicit_unit, str):
+        return None
+    unit = explicit_unit or inline_unit
+    if not isinstance(unit, str):
+        return None
+    if inline_unit and entry.get('unit'):
+        if _norm_unit(inline_unit) != _norm_unit(unit):
+            return None
+    if kind == 'dir':
+        if unit.strip().lower() not in ('', '°', 'deg', 'degree', 'degrees'):
+            return None
+        if not 0 <= value <= 360:
+            return None
+    else:
+        if uom_for(kind, unit) is None:
+            return None
+        if kind != 'temp' and value < 0:
+            return None
+        if kind == 'uvi' and (value > 15 or not value.is_integer()):
+            return None
+    return value, unit
+
+
+def _parse_ws90_extra(entries, fields, out):
+    """Read only named IDs in the appropriate gateway section."""
+    if not isinstance(entries, list):
+        return
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        field = fields.get(str(entry.get('id', '')).strip().lower())
+        if field is None:
+            continue
+        key, kind = field
+        reading = _extra_ws90_reading(entry, kind)
+        if reading is not None:
+            out[key] = reading
+
+
 def normalize(raw):
     """Turn a livedata reply into neutral readings. Missing/blank values stay None."""
     out = {'has_ws90': False, 'has_wh57': False,
            'temp': None, 'hum': None, 'wdir': None, 'wspeed': None,
+           'gateway_temp': None, 'gateway_hum': None,
+           'gateway_abs_press': None, 'gateway_rel_press': None,
+           'ws90_battery': None, 'ws90_signal': None,
+           'wh57_battery': None, 'wh57_signal': None,
            'strike_count': None, 'strike_dist': None, 'strike_ts': None}
+    out.update({key: None for key, _ in WS90_EXTRA_ITEMS.values()})
+    out.update({key: None for key, _ in WS90_RAIN_ITEMS.values()})
     if not isinstance(raw, dict):
         return out
     entries = raw.get('common_list')
@@ -764,6 +907,26 @@ def normalize(raw):
             continue
         out[key] = (value, entry.get('unit') or unit)
     out['has_ws90'] = any(out[k] is not None for k in ('temp', 'hum', 'wdir', 'wspeed'))
+    _parse_ws90_extra(entries, WS90_EXTRA_ITEMS, out)
+    _parse_ws90_extra(raw.get('piezoRain'), WS90_RAIN_ITEMS, out)
+
+    # The gateway's own temperature/humidity/barometer are in wh25, not the
+    # outdoor common_list. Missing or invalid fields do not overwrite readings.
+    indoor = raw.get('wh25')
+    if isinstance(indoor, list):
+        indoor = indoor[0] if len(indoor) == 1 else None
+    if isinstance(indoor, dict):
+        value, unit = parse_reading(indoor.get('intemp'))
+        if value is not None:
+            out['gateway_temp'] = (value, indoor.get('unit') or unit)
+        value, unit = parse_reading(indoor.get('inhumi'))
+        if value is not None and 0 <= value <= 100 and unit in ('', '%'):
+            out['gateway_hum'] = (value, unit)
+        for field, key in (('abs', 'gateway_abs_press'),
+                           ('rel', 'gateway_rel_press')):
+            value, unit = parse_reading(indoor.get(field))
+            if value is not None and value > 0:
+                out[key] = (value, unit)
 
     lightning = raw.get('lightning')
     if isinstance(lightning, list):
@@ -790,11 +953,11 @@ def normalize(raw):
 # nodes
 # --------------------------------------------------------------------------
 
-def _set_measure(node, driver, reading, kind):
+def _set_measure(node, driver, reading, kind, precision=2):
     """Write a (value, unit) reading, selecting the UOM from its unit when it has one."""
     if not reading or reading[0] is None:
         return
-    value = round(reading[0], 2)
+    value = round(reading[0], precision)
     uom = uom_for(kind, reading[1])
     if uom is None:
         if kind in UNIT_TABLES:
@@ -804,14 +967,38 @@ def _set_measure(node, driver, reading, kind):
         node.setDriver(driver, value, uom=uom)
 
 
+def _set_sensor_levels(node, readings, role):
+    """Publish integer diagnostics; -1 means no usable reported value.
+
+    These are informational. A failure to publish either new driver must not
+    change lightning validity or the existing measurement processing.
+    """
+    for driver, key in (('BATLVL', role + '_battery'), ('RFSS', role + '_signal')):
+        value = readings.get(key)
+        try:
+            node.setDriver(driver, value if value is not None else -1)
+        except Exception as ex:
+            LOGGER.warning('Could not publish %s %s: %s', role, driver, ex)
+
+
 class EcowittGateway(Node):
-    """GW1100 gateway: online/offline."""
+    """GW1100 gateway and its own indoor weather measurements."""
 
     id = 'ecowittgateway'
-    drivers = [_dv('ST', 25, 'Gateway Status')]
+    drivers = [
+        _dv('ST', 25, 'Gateway Status'),
+        _dv('CLITEMP', 17, 'Indoor Temperature'),
+        _dv('CLIHUM', 22, 'Indoor Humidity'),
+        _dv('ATMPRES', 23, 'Absolute Pressure'),
+        _dv('BARPRES', 23, 'Relative Pressure'),
+    ]
 
     def update(self, readings):
         self.setDriver('ST', 1)
+        _set_measure(self, 'CLITEMP', readings.get('gateway_temp'), 'temp')
+        _set_measure(self, 'CLIHUM', readings.get('gateway_hum'), 'hum')
+        _set_measure(self, 'ATMPRES', readings.get('gateway_abs_press'), 'press')
+        _set_measure(self, 'BARPRES', readings.get('gateway_rel_press'), 'press')
 
 
 class EcowittWS90(Node):
@@ -824,9 +1011,27 @@ class EcowittWS90(Node):
         _dv('CLIHUM', 22, 'Humidity'),
         _dv('SPEED', 48, 'Wind Speed'),
         _dv('WINDDIR', 76, 'Wind Direction'),
+        {'driver': 'BATLVL', 'value': -1, 'uom': 114, 'name': 'Battery Level'},
+        {'driver': 'RFSS', 'value': -1, 'uom': 114, 'name': 'Signal Level'},
+        _dv('GV0', 17, 'Feels Like'),
+        _dv('GV1', 31, 'VPD'),
+        _dv('DEWPT', 17, 'Dew Point'),
+        _dv('GUST', 48, 'Gust Speed'),
+        _dv('GV2', 48, 'Day Wind Max'),
+        _dv('SOLRAD', 74, 'Solar Irradiance'),
+        _dv('UV', 71, 'UV Index'),
+        _dv('GV3', 76, '10 Min Avg Wind Direction'),
+        _dv('GV4', 105, 'Rain Event'),
+        _dv('RAINRT', 24, 'Rain Rate'),
+        _dv('GV5', 105, 'Rain 24 Hours'),
+        _dv('PRECIP', 105, 'Rain Day'),
+        _dv('GV6', 105, 'Rain Week'),
+        _dv('GV7', 105, 'Rain Month'),
+        _dv('GV8', 105, 'Rain Year'),
     ]
 
     def update(self, readings):
+        _set_sensor_levels(self, readings, 'ws90')
         if not readings.get('has_ws90'):
             self.setDriver('ST', 0)
             return
@@ -836,6 +1041,26 @@ class EcowittWS90(Node):
         _set_measure(self, 'CLIHUM', readings.get('hum'), 'hum')
         _set_measure(self, 'SPEED', readings.get('wspeed'), 'speed')
         _set_measure(self, 'WINDDIR', readings.get('wdir'), 'dir')
+        for driver, key, kind in (
+            ('GV0', 'feels_like', 'temp'),
+            ('GV1', 'vpd', 'vpd'),
+            ('DEWPT', 'dewpoint', 'temp'),
+            ('GUST', 'gust', 'speed'),
+            ('GV2', 'max_wind', 'speed'),
+            ('SOLRAD', 'solar', 'solar'),
+            ('UV', 'uvi', 'uvi'),
+            ('GV3', 'avg_dir', 'dir'),
+            ('GV4', 'rain_event', 'rain'),
+            ('RAINRT', 'rain_rate', 'rainrate'),
+            ('GV5', 'rain_24h', 'rain'),
+            ('PRECIP', 'rain_day', 'rain'),
+            ('GV6', 'rain_week', 'rain'),
+            ('GV7', 'rain_month', 'rain'),
+            ('GV8', 'rain_year', 'rain'),
+        ):
+            # Keep VPD's three decimals; all others retain existing rounding.
+            _set_measure(self, driver, readings.get(key), kind,
+                         precision=3 if kind == 'vpd' else 2)
 
 
 class EcowittWH57(Node):
@@ -849,6 +1074,8 @@ class EcowittWH57(Node):
         _dv('DISTANC', 83, 'Last Strike Distance'),
         _dv('DUR', 20, 'Hours Since Last Strike'),
         _dv('TIME', 20, 'Continuous Monitoring Hours'),
+        {'driver': 'BATLVL', 'value': -1, 'uom': 114, 'name': 'Battery Level'},
+        {'driver': 'RFSS', 'value': -1, 'uom': 114, 'name': 'Signal Level'},
     ]
 
     def update(self, readings):
@@ -856,6 +1083,7 @@ class EcowittWH57(Node):
             self.setDriver('ERR', 1)
             self.setDriver('TIME', 0)
             self.setDriver('ST', 0)
+            _set_sensor_levels(self, readings, 'wh57')
             return
 
         self.setDriver('ST', 1)
@@ -884,6 +1112,7 @@ class EcowittWH57(Node):
 
         if hours is not None:
             self.setDriver('DUR', hours)
+        _set_sensor_levels(self, readings, 'wh57')
 
 # role, address, name, class, present-in-readings test
 NODE_SPECS = (
@@ -923,13 +1152,21 @@ def configure(poly, primary, params):
         host = ''  # Invalid configuration must not initiate live or simulated polling.
 
     simulation_validity = simulate and str(params.get('simulation_validity', 'false')).strip().lower() == 'true'
+    # Missing parameter retains the conservative existing default. Explicit
+    # invalid settings cannot make lightning monitoring valid.
+    signal_text = str(params.get('lightning_min_signal', DEFAULT_LIGHTNING_MIN_SIGNAL)).strip()
+    minimum = int(signal_text) if signal_text in ('1', '2', '3', '4') else None
     with _S['refresh_lock']:
-        changed = (simulation_validity != _S['simulation_validity']) or (host != _S['host']) or (simulate != _S['simulate'])
+        source_changed = ((simulation_validity != _S['simulation_validity'])
+                          or (host != _S['host']) or (simulate != _S['simulate']))
+        threshold_changed = minimum != _S['lightning_min_signal']
+        changed = source_changed or threshold_changed
         _S['host'] = host
         _S['simulate'] = simulate
         _S['simulation_validity'] = simulation_validity
+        _S['lightning_min_signal'] = minimum
 
-        if changed:
+        if source_changed:
             mark_offline()
             _S['net_fail'] = 0
             _S['logged_raw'] = False
@@ -940,6 +1177,18 @@ def configure(poly, primary, params):
             _S['live_display_initialized'] = False
             _notice(poly, LIVE_NOTICE_KEY)
             _notice(poly, NOTICE_KEY)
+        elif threshold_changed:
+            # New thresholds must establish their own monitoring window;
+            # preserve strike records, pending persistence and other nodes.
+            _reset_monitoring_continuity()
+            wh57 = _S['nodes'].get('wh57')
+            if wh57 is not None:
+                for driver, value in (('ERR', 1), ('TIME', 0)):
+                    try:
+                        wh57.setDriver(driver, value, force=True)
+                    except Exception as ex:
+                        LOGGER.warning('Could not invalidate WH57 %s: %s', driver, ex)
+            _notice(poly, LIVE_NOTICE_KEY)
 
     if is_simulating():
         _notice(poly, SIM_NOTICE_KEY,
@@ -951,6 +1200,9 @@ def configure(poly, primary, params):
     elif not simulate and not host:
         _notice(poly, CONFIG_NOTICE_KEY,
                 'simulation is false but gateway_host is empty. Enter the gateway address. Live monitoring is unavailable until configured.')
+    elif minimum is None:
+        _notice(poly, CONFIG_NOTICE_KEY,
+                'Invalid lightning_min_signal: enter a whole number from 1 to 4. Lightning monitoring is Invalid until corrected.')
     else:
         _notice(poly, CONFIG_NOTICE_KEY)
     if changed and _S['started']:
@@ -1026,6 +1278,8 @@ def mark_offline():
         updates = [('ST', 0)]
         if getattr(node, 'id', None) == 'ecowittwh57':
             updates = [('ERR', 1), ('TIME', 0)] + updates
+        if getattr(node, 'id', None) in ('ecowittws90', 'ecowittwh57'):
+            updates += [('BATLVL', -1), ('RFSS', -1)]
         for driver, value in updates:
             try:
                 node.setDriver(driver, value, force=True)
@@ -1072,7 +1326,7 @@ def _update_live_wh57(node, readings, lightning_saved):
     stamp = max(raw_stamp or 0, saved_stamp or 0) or None
     count = readings.get('strike_count')
     signal = readings['live_signal']
-    healthy = (signal == 4 and readings['live_clock_ok']
+    healthy = (_signal_meets_minimum(signal) and readings['live_clock_ok']
                and readings.get('has_wh57') and lightning_saved
                and _S['persist_ok'] and _S['pending_strike'] is None)
     hours = _monitor_sample() if healthy else 0
@@ -1112,6 +1366,7 @@ def _update_live_wh57(node, readings, lightning_saved):
         node.setDriver('DUR', min(age, 100000) if age is not None else 0)
     node.setDriver('ST', 1 if signal in (1, 2, 3, 4) else 0)
     node.setDriver('TIME', hours)
+    _set_sensor_levels(node, readings, 'wh57')
     if valid:
         node.setDriver('ERR', 0)
     _S['live_display_initialized'] = True
@@ -1177,6 +1432,12 @@ def refresh(poly, primary):
         _S['net_fail'] = 0
         _notice(poly, NOTICE_KEY)
         readings = normalize(raw) if is_simulating() else _read_live_status(poly, raw)
+        if is_simulating():
+            # Stable example grades apply only to sensors present in simulation.
+            for role in ('ws90', 'wh57'):
+                if readings['has_' + role]:
+                    readings[role + '_battery'] = 5
+                    readings[role + '_signal'] = 4
 
         # Revoke validity before publishing a changed strike observation.
         prior = _S['lightning_history'] or {}
@@ -1244,7 +1505,7 @@ def refresh(poly, primary):
                 if role == 'wh57':
                     # Simulation validity remains explicitly opt-in.
                     if (is_simulating() and lightning_saved and _S['persist_ok']
-                            and readings.get('has_wh57')):
+                            and readings.get('has_wh57') and _signal_meets_minimum(4)):
                         hours = _monitor_sample()
                         node.setDriver('TIME', hours)
                         # Unknown last strike must not authorize a restart.

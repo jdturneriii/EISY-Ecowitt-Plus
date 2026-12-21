@@ -66,6 +66,7 @@ def reset():
         pending_strike=None,
         monitor_window=None,
         simulation_validity=False,
+        lightning_min_signal=4,
         live_display_initialized=False
     )
 
@@ -3092,6 +3093,10 @@ def test_high_volume_same_timestamp_increase_fails_closed(accelerated_monitor):
 # Live GW1100B firmware 2.4.6: payload shapes captured on 2026-12-20.
 def _captured_live_payload():
     return {
+        'wh25': [{
+            'intemp': '69.1', 'unit': 'F', 'inhumi': '52%',
+            'abs': '28.93 inHg', 'rel': '28.93 inHg',
+        }],
         'common_list': [
             {'id': '0x02', 'val': '68.0', 'unit': 'F'},
             {'id': '0x07', 'val': '52%'},
@@ -3249,7 +3254,8 @@ def test_live_monitor_retains_strike_and_resets_continuity(live_monitor, tmp_pat
     poly, raw, sensors, poll = live_monitor
     initial = poll(0)
     assert initial == {'ST': 1, 'ERR': 1, 'PULSCNT': 1,
-                       'DISTANC': 3.7, 'DUR': 0.14, 'TIME': 0}
+                       'DISTANC': 3.7, 'DUR': 0.14, 'TIME': 0,
+                       'BATLVL': 5, 'RFSS': 4}
     assert poll(60)['ERR'] == 0
     assert poll()['TIME'] == 0.02
     for signal in ('3', '2', '1', '0', '--'):
@@ -3292,7 +3298,7 @@ def test_live_initial_no_strike_clears_restored_simulation_values(live_monitor):
     ] if address == 'wh57' else []
     state = poll(0)
     assert state == {'ST': 1, 'ERR': 1, 'PULSCNT': 0, 'DISTANC': 0,
-                     'DUR': 0, 'TIME': 0}
+                     'DUR': 0, 'TIME': 0, 'BATLVL': 5, 'RFSS': 4}
     state = poll(60)
     assert state['ERR'] == 1 and state['TIME'] == 0.01
     assert en._S['lightning_history']['last_strike_ts'] is None
@@ -3411,3 +3417,487 @@ def test_live_signal_persistence_and_six_hour_monitoring_boundary(live_monitor):
     # A missed polling interval must interrupt continuity.
     state = poll(100)
     assert state['TIME'] == 0 and state['ERR'] == 1
+
+
+# Gateway-local weather and raw wireless sensor diagnostics.
+def test_gateway_weather_independent_of_outdoor_readings():
+    raw = _captured_live_payload()
+    # Distinct values guard against accidentally interchanging abs and rel.
+    raw['wh25'][0]['rel'] = '29.91 inHg'
+    raw['common_list'].append({'id': '5', 'val': '1.122 kPa'})
+    readings = en.normalize(raw)
+    gateway = FakeNode(en.EcowittGateway)
+    outside = FakeNode(en.EcowittWS90)
+    en.EcowittGateway.update(gateway, readings)
+    en.EcowittWS90.update(outside, readings)
+    assert gateway.set == {
+        'ST': (1, None), 'CLITEMP': (69.1, 17), 'CLIHUM': (52.0, None),
+        'ATMPRES': (28.93, 23), 'BARPRES': (29.91, 23),
+    }
+    assert outside.set['CLITEMP'] == (68.0, 17)
+    assert outside.set['CLIHUM'] == (52.0, None)
+    assert readings['temp'] == (68.0, 'F')
+
+
+@pytest.mark.parametrize('unit,uom,absolute,relative', [
+    ('inHg', 23, 28.93, 29.91),
+    ('hPa', 118, 980.1, 1013.4),
+    ('mbar', 117, 980.1, 1013.4),
+    ('mb', 117, 980.1, 1013.4),
+    ('kPa', 31, 98.01, 101.34),
+    ('mmHg', 127, 735.14, 760.13),
+])
+def test_gateway_pressure_and_temperature_units(unit, uom, absolute, relative):
+    readings = en.normalize({'wh25': [{
+        'intemp': '20.4', 'unit': 'C', 'inhumi': '44%',
+        'abs': f'{absolute} {unit}', 'rel': f'{relative} {unit}',
+    }]})
+    node = FakeNode(en.EcowittGateway)
+    en.EcowittGateway.update(node, readings)
+    assert node.set['CLITEMP'] == (20.4, 4)
+    assert node.set['ATMPRES'] == (absolute, uom)
+    assert node.set['BARPRES'] == (relative, uom)
+    assert node.set['CLIHUM'] == (44.0, None)
+    assert not readings['has_ws90']
+
+
+@pytest.mark.parametrize('indoor', [
+    None, [], '--', [None], [{}, {}],
+    {'intemp': '--', 'inhumi': '105%', 'abs': '--', 'rel': '-1 inHg'},
+    {'intemp': '20', 'unit': 'unknown', 'inhumi': '5 mph',
+     'abs': '29 unknown', 'rel': '0 inHg'},
+])
+def test_bad_gateway_readings_preserve_last_values(indoor):
+    node = FakeNode(en.EcowittGateway)
+    en.EcowittGateway.update(node, en.normalize(_captured_live_payload()))
+    original = node.set.copy()
+    en.EcowittGateway.update(node, en.normalize({'wh25': indoor}))
+    assert node.set == original
+
+
+def test_partial_gateway_readings_update_independently():
+    node = FakeNode(en.EcowittGateway)
+    en.EcowittGateway.update(node, en.normalize(_captured_live_payload()))
+    previous = node.set.copy()
+    en.EcowittGateway.update(node, en.normalize({'wh25': [
+        {'intemp': '--', 'inhumi': '43%', 'abs': '28.95 inHg'}]}))
+    assert node.set['CLITEMP'] == previous['CLITEMP']
+    assert node.set['BARPRES'] == previous['BARPRES']
+    assert node.set['CLIHUM'] == (43.0, None)
+    assert node.set['ATMPRES'] == (28.95, 23)
+
+
+@pytest.mark.parametrize('model,type_id', [('wh90', '48'), ('wh57', '26')])
+@pytest.mark.parametrize('batt,signal,expected', [
+    ('5', '4', (4, 5)), ('0', '0', (0, 0)), ('6', '1', (1, 6)),
+    ('9', '--', (None, None)), ('--', '3', (3, None)),
+    ('5', '--', (None, 5)), ('1.5', '2.5', (None, None)),
+    (True, False, (None, None)), ('-1', '9', (None, None)),
+])
+def test_sensor_native_integer_levels(model, type_id, batt, signal, expected):
+    status = [{'img': model, 'type': type_id, 'id': 'E7B8',
+               'idst': '1', 'batt': batt, 'signal': signal}]
+    actual = en._sensor_levels(status, model, type_id)
+    assert actual == expected
+    assert all(value is None or type(value) is int for value in actual)
+
+
+@pytest.mark.parametrize('sensors', [None, {}, [], [{'img': 'wh90', 'type': '48'}]])
+def test_missing_registered_sensor_levels(sensors):
+    assert en._sensor_levels(sensors, 'wh90', '48') == (None, None)
+
+
+def test_simulation_publishes_new_fields(accelerated_monitor):
+    _, _, drivers = accelerated_monitor
+    assert drivers()['BATLVL'] == 5 and drivers()['RFSS'] == 4
+    ws90 = en._S['nodes']['ws90']
+    gateway = en._S['nodes']['gw']
+    assert ws90.getDriver('BATLVL') == 5 and ws90.getDriver('RFSS') == 4
+    assert gateway.getDriver('CLITEMP') == 69.1
+    assert gateway.getDriver('CLIHUM') == 52
+    assert gateway.getDriver('ATMPRES') == 28.93
+    assert gateway.getDriver('BARPRES') == 29.91
+
+
+def test_live_gateway_weather_and_sensor_diagnostics(live_monitor):
+    _, raw, sensors, poll = live_monitor
+    sensors[0].update(batt='2', signal='3')
+    sensors[1].update(batt='5', signal='4')
+    raw['wh25'][0]['rel'] = '29.91 inHg'
+    state = poll(0)
+    gateway = en._S['nodes']['gw']
+    ws90 = en._S['nodes']['ws90']
+    assert gateway.getDriver('CLITEMP') == 69.1
+    assert gateway.getDriver('CLIHUM') == 52
+    assert gateway.getDriver('ATMPRES') == 28.93
+    assert gateway.getDriver('BARPRES') == 29.91
+    assert ws90.getDriver('CLITEMP') == 68
+    assert ws90.getDriver('BATLVL') == 2 and ws90.getDriver('RFSS') == 3
+    assert state['BATLVL'] == 5 and state['RFSS'] == 4
+    assert poll(60)['ERR'] == 0
+    # Battery and WS90 diagnostics do not affect WH57 monitoring validity.
+    sensors[0].update(batt='9', signal='0')
+    sensors[1]['batt'] = '9'
+    state = poll()
+    assert ws90.getDriver('BATLVL') == -1
+    assert ws90.getDriver('RFSS') == 0
+    assert state['BATLVL'] == -1 and state['RFSS'] == 4
+    assert state['ERR'] == 0 and state['TIME'] == 0.02
+
+
+def test_live_signal_zero_distinct_from_unavailable(live_monitor):
+    _, _, sensors, poll = live_monitor
+    poll(0)
+    assert poll(60)['ERR'] == 0
+    for grade, expected in [('3', 3), ('0', 0), ('--', -1)]:
+        sensors[1]['signal'] = grade
+        state = poll()
+        assert state['RFSS'] == expected
+        assert state['BATLVL'] == 5  # Cached battery grade is still reported.
+        assert state['ERR'] == 1 and state['TIME'] == 0
+        assert state['ST'] == int(expected > 0)
+        assert state['PULSCNT'] == 1 and state['DISTANC'] == 3.7
+    sensors[1]['signal'] = '4'
+    assert poll()['ERR'] == 1
+    assert poll(60)['ERR'] == 0
+
+
+def test_live_missing_status_clears_both_sensor_diagnostics(live_monitor, monkeypatch):
+    _, _, _, poll = live_monitor
+    poll(0)
+    assert poll(60)['ERR'] == 0
+    def fail(host):
+        raise en.NetError('sensor status unavailable')
+    monkeypatch.setattr(en, 'fetch_sensors', fail)
+    state = poll()
+    assert state['BATLVL'] == -1 and state['RFSS'] == -1
+    assert state['ERR'] == 1 and state['TIME'] == 0
+    ws90 = en._S['nodes']['ws90']
+    assert ws90.getDriver('BATLVL') == -1 and ws90.getDriver('RFSS') == -1
+    assert ws90.getDriver('ST') == 1  # Existing WS90 status rules are unchanged.
+    gateway = en._S['nodes']['gw']
+    assert gateway.getDriver('ST') == 1
+    assert gateway.getDriver('ATMPRES') == 28.93
+
+
+def test_live_gateway_connection_loss_clears_diagnostics(live_monitor, monkeypatch):
+    _, _, _, poll = live_monitor
+    poll(0)
+    assert poll(60)['ERR'] == 0
+    def fail(host):
+        raise en.NetError('gateway unreachable')
+    monkeypatch.setattr(en, 'fetch_livedata', fail)
+    state = poll()
+    assert state['ERR'] == 1 and state['TIME'] == 0
+    assert state['BATLVL'] == -1 and state['RFSS'] == -1
+    ws90 = en._S['nodes']['ws90']
+    assert ws90.getDriver('BATLVL') == -1 and ws90.getDriver('RFSS') == -1
+    assert en._S['nodes']['gw'].getDriver('ATMPRES') == 28.93
+
+
+def test_diagnostic_reporting_failure_does_not_invalidate_lightning(live_monitor, monkeypatch):
+    _, _, sensors, poll = live_monitor
+    poll(0)
+    assert poll(60)['ERR'] == 0
+    wh57 = en._S['nodes']['wh57']
+    original = wh57.setDriver
+    def report(driver, value, **kwargs):
+        if driver == 'BATLVL':
+            raise RuntimeError('diagnostic report failed')
+        return original(driver, value, **kwargs)
+    monkeypatch.setattr(wh57, 'setDriver', report)
+    sensors[1]['batt'] = '2'
+    state = poll()
+    assert state['ERR'] == 0 and state['TIME'] == 0.02
+    assert state['RFSS'] == 4 and state['PULSCNT'] == 1
+
+
+def test_new_profile_editors_and_driver_units():
+    from pathlib import Path
+    profile = json.loads((Path(__file__).parent.parent / 'profile.json').read_text())
+    editors = {e['id']: e for e in profile['editors']}
+    definitions = {n['id']: n for n in profile['nodedefs']}
+    for cls in (en.EcowittGateway, en.EcowittWS90, en.EcowittWH57):
+        properties = {p['id']: p for p in definitions[cls.id]['properties']}
+        for driver in cls.drivers:
+            prop = properties[driver['driver']]
+            assert prop['name'] == driver['name']
+            ranges = editors[prop['editor']]['ranges']
+            assert str(driver['uom']) in {r['uom'] for r in ranges}
+    for editor, maximum in [('ecw_battery', 6), ('ecw_signal', 4)]:
+        r = editors[editor]['ranges'][0]
+        assert r == {'uom': '114', 'min': -1, 'max': maximum, 'step': 1, 'prec': 0}
+    assert {r['uom'] for r in editors['ecw_press']['ranges']} == {
+        str(uom) for uom in en.UNIT_TABLES['press'].values()
+    }
+
+
+# Complete WS90 weather panel: use distinct example values to catch ID swaps.
+def _complete_ws90_payload():
+    raw = _captured_live_payload()
+    raw['common_list'] += [
+        {'id': '3', 'val': '67.3', 'unit': 'F'},
+        {'id': '5', 'val': '1.231 kPa'},
+        {'id': '0x03', 'val': '45.9', 'unit': 'F'},
+        {'id': '0x0C', 'val': '4.25 mph'},
+        {'id': '0x19', 'val': '19.25 mph'},
+        {'id': '0x15', 'val': '8.37 W/m2'},
+        {'id': '0x17', 'val': '2'},
+        {'id': '0x6D', 'val': '224'},
+    ]
+    raw['piezoRain'] = [
+        {'id': 'srain_piezo', 'val': '0'},
+        {'id': '0x0D', 'val': '0.12 in'},
+        {'id': '0x0E', 'val': '0.25 in/Hr'},
+        {'id': '0x7C', 'val': '0.24 in'},
+        {'id': '0x10', 'val': '0.10 in'},
+        {'id': '0x11', 'val': '0.75 in'},
+        {'id': '0x12', 'val': '2.34 in'},
+        {'id': '0x13', 'val': '15.67 in', 'battery': '5'},
+    ]
+    return raw
+
+
+EXPECTED_WS90_EXTRAS = {
+    'GV0': (67.3, 17), 'GV1': (1.231, 31), 'DEWPT': (45.9, 17),
+    'GUST': (4.25, 48), 'GV2': (19.25, 48), 'SOLRAD': (8.37, 74),
+    'UV': (2.0, 71), 'GV3': (224.0, None),
+    'GV4': (0.12, 105), 'RAINRT': (0.25, 24), 'GV5': (0.24, 105),
+    'PRECIP': (0.10, 105), 'GV6': (0.75, 105),
+    'GV7': (2.34, 105), 'GV8': (15.67, 105),
+}
+
+
+def test_complete_ws90_distinct_values():
+    raw = _complete_ws90_payload()
+    node = FakeNode(en.EcowittWS90)
+    en.EcowittWS90.update(node, en.normalize(raw))
+    assert {driver: node.set[driver] for driver in EXPECTED_WS90_EXTRAS} == EXPECTED_WS90_EXTRAS
+    # Original outdoor fields and new diagnostics remain independent.
+    assert node.set['CLITEMP'] == (68.0, 17)
+    assert node.set['CLIHUM'] == (52.0, None)
+    assert node.set['WINDDIR'] == (315.0, None)
+    assert node.set['SPEED'] == (0.0, 48)
+    assert node.set['ST'] == (1, None)
+
+
+def test_full_ws90_live_refresh_preserves_lightning_semantics(live_monitor):
+    _, raw, _, poll = live_monitor
+    raw.update(_complete_ws90_payload())
+    poll(0)
+    wh57 = poll(60)
+    assert wh57['ERR'] == 0
+    assert wh57['PULSCNT'] == 1 and wh57['DISTANC'] == 3.7
+    assert wh57['TIME'] > 0
+    ws90 = en._S['nodes']['ws90']
+    for driver, (value, uom) in EXPECTED_WS90_EXTRAS.items():
+        assert ws90.getDriver(driver) == value
+        if uom is not None:
+            assert next(d['uom'] for d in ws90.drivers if d['driver'] == driver) == uom
+    # Partial or missing new fields are not a lightning monitoring failure.
+    raw['common_list'] = _captured_live_payload()['common_list']
+    raw['piezoRain'] = '--'
+    after = poll()
+    assert after['ERR'] == 0 and after['TIME'] >= wh57['TIME']
+    for driver, (value, _) in EXPECTED_WS90_EXTRAS.items():
+        assert ws90.getDriver(driver) == value
+
+
+@pytest.mark.parametrize('item,value,unit,driver,expected', [
+    ('3', '19.6', 'C', 'GV0', (19.6, 4)),
+    ('0x03', '-4.3', 'C', 'DEWPT', (-4.3, 4)),
+    ('0x0C', '12.25 km/h', None, 'GUST', (12.25, 32)),
+    ('0x19', '7.25 m/s', None, 'GV2', (7.25, 40)),
+    ('0x15', '8.37 W/m²', None, 'SOLRAD', (8.37, 74)),
+    ('0x15', '8.37 W/m^2', None, 'SOLRAD', (8.37, 74)),
+    ('0x05', '0.007 kPa', None, 'GV1', (0.007, 31)),
+    ('0x17', 0, None, 'UV', (0.0, 71)),
+    ('0x6D', '360°', None, 'GV3', (360.0, None)),
+])
+def test_extra_ws90_units(item, value, unit, driver, expected):
+    raw = _captured_live_payload()
+    raw['common_list'].append({'id': item, 'val': value, 'unit': unit})
+    node = FakeNode(en.EcowittWS90)
+    en.EcowittWS90.update(node, en.normalize(raw))
+    assert node.set[driver] == expected
+
+
+@pytest.mark.parametrize('item,driver', [
+    ('0x0D', 'GV4'), ('0x7C', 'GV5'), ('0x10', 'PRECIP'),
+    ('0x11', 'GV6'), ('0x12', 'GV7'), ('0x13', 'GV8'),
+])
+def test_piezo_rain_metric_units_and_zero_resets(item, driver):
+    raw = _captured_live_payload()
+    raw['piezoRain'] = [{'id': item, 'val': '12.34 mm'}]
+    node = FakeNode(en.EcowittWS90)
+    en.EcowittWS90.update(node, en.normalize(raw))
+    assert node.set[driver] == (12.34, 82)
+    # Totals are gateway totals, not plugin accumulators.
+    raw['piezoRain'][0]['val'] = '0.00 mm'
+    en.EcowittWS90.update(node, en.normalize(raw))
+    assert node.set[driver] == (0.0, 82)
+
+
+@pytest.mark.parametrize('unit,uom', [
+    ('mm/Hr', 46), ('mm/h', 46), ('in/Hr', 24), ('in/h', 24),
+])
+def test_piezo_rain_rate_units(unit, uom):
+    raw = _captured_live_payload()
+    raw['piezoRain'] = [{'id': '0x0E', 'val': f'3.25 {unit}'}]
+    node = FakeNode(en.EcowittWS90)
+    en.EcowittWS90.update(node, en.normalize(raw))
+    assert node.set['RAINRT'] == (3.25, uom)
+
+
+@pytest.mark.parametrize('section,item,val,unit,driver', [
+    ('common_list', '3', '--', 'F', 'GV0'),
+    ('common_list', '3', '65 F', 'C', 'GV0'),
+    ('common_list', '3', '65', [], 'GV0'),
+    ('common_list', '5', '70 F', None, 'GV1'),
+    ('common_list', '5', '-1 kPa', None, 'GV1'),
+    ('common_list', '0x03', '10', None, 'DEWPT'),
+    ('common_list', '0x0C', '-1 mph', None, 'GUST'),
+    ('common_list', '0x19', '10 rpm', None, 'GV2'),
+    ('common_list', '0x15', '100 lux', None, 'SOLRAD'),
+    ('common_list', '0x17', '16', None, 'UV'),
+    ('common_list', '0x17', '1.5', None, 'UV'),
+    ('common_list', '0x17', True, None, 'UV'),
+    ('common_list', '0x6D', '361', None, 'GV3'),
+    ('common_list', '0x6D', '180 mph', None, 'GV3'),
+    ('piezoRain', '0x0D', '-1 in', None, 'GV4'),
+    ('piezoRain', '0x0E', '12 mm', None, 'RAINRT'),
+    ('piezoRain', '0x7C', '--', None, 'GV5'),
+    ('piezoRain', '0x10', 'NaN', None, 'PRECIP'),
+    ('piezoRain', '0x11', '1', None, 'GV6'),
+    ('piezoRain', '0x12', '1 mph', None, 'GV7'),
+    ('piezoRain', '0x13', '1 mm/Hr', None, 'GV8'),
+])
+def test_bad_ws90_optional_measurements_preserve_last_value(section, item, val, unit, driver):
+    raw = _complete_ws90_payload()
+    node = FakeNode(en.EcowittWS90)
+    en.EcowittWS90.update(node, en.normalize(raw))
+    previous = node.set[driver]
+    raw = _captured_live_payload()
+    raw.setdefault(section, []).append({'id': item, 'val': val, 'unit': unit})
+    en.EcowittWS90.update(node, en.normalize(raw))
+    assert node.set[driver] == previous
+    assert node.set['ST'] == (1, None)
+
+
+def test_rain_sections_never_mixed():
+    raw = _captured_live_payload()
+    raw['rain'] = [{'id': '0x10', 'val': '99 in'}]
+    raw['common_list'].append({'id': '0x10', 'val': '99 in'})
+    node = FakeNode(en.EcowittWS90)
+    en.EcowittWS90.update(node, en.normalize(raw))
+    assert 'PRECIP' not in node.set
+    raw['piezoRain'] = [{'id': '0x10', 'val': '0.10 in'}]
+    en.EcowittWS90.update(node, en.normalize(raw))
+    assert node.set['PRECIP'] == (0.10, 105)
+
+
+def test_full_weather_simulation():
+    reset()
+    node = FakeNode(en.EcowittWS90)
+    en.EcowittWS90.update(node, en.normalize(en.sim_livedata()))
+    assert all(driver in node.set for driver in EXPECTED_WS90_EXTRAS)
+    assert node.set['GV1'] == (1.231, 31)
+    assert node.set['RAINRT'] == (0.0, 24)
+
+
+def test_extra_weather_profile_precision_and_uoms():
+    from pathlib import Path
+    profile = json.loads((Path(__file__).parent.parent / 'profile.json').read_text())
+    ranges = {entry['id']: entry['ranges'] for entry in profile['editors']}
+    assert ranges['ecw_vpd'][0]['prec'] == 3
+    assert ranges['ecw_solar'][0]['prec'] == 2
+    assert ranges['ecw_uv'][0]['prec'] == 0
+    assert {r['uom'] for r in ranges['ecw_rain']} == {'105', '82'}
+    assert {r['uom'] for r in ranges['ecw_rainrate']} == {'24', '46'}
+    ws = next(n for n in profile['nodedefs'] if n['id'] == en.EcowittWS90.id)
+    assert len(ws['properties']) == 22
+    assert len({p['id'] for p in ws['properties']}) == 22
+
+
+@pytest.mark.parametrize('minimum', [1, 2, 3, 4])
+def test_configurable_signal_threshold_boundaries(minimum, live_monitor, monkeypatch):
+    poly, _, sensors, poll = live_monitor
+    # Keep the fixture's polls deterministic; do not start an actual refresh thread.
+    monkeypatch.setattr(en.threading, 'Thread', lambda **kwargs: type(
+        'NoThread', (), {'start': lambda self: None})())
+    en.configure(poly, 'ctl', {'gateway_host': 'gateway', 'simulation': 'false',
+                              'lightning_min_signal': str(minimum)})
+    for grade in (minimum, 4):
+        sensors[1]['signal'] = str(grade)
+        poll(0)
+        state = poll(60)
+        assert state['ERR'] == 0 and state['TIME'] > 0
+        assert en.LIVE_NOTICE_KEY not in poly.Notices
+    for grade in (str(minimum - 1), '0', '--'):
+        sensors[1]['signal'] = grade
+        state = poll()
+        assert state['ERR'] == 1 and state['TIME'] == 0
+        assert state['ST'] == (1 if grade not in ('0', '--') else 0)
+        assert state['PULSCNT'] == 1 and state['DISTANC'] == 3.7
+        assert en.LIVE_NOTICE_KEY in poly.Notices
+        sensors[1]['signal'] = str(minimum)
+        assert poll()['ERR'] == 1
+        assert poll(60)['ERR'] == 0
+
+
+@pytest.mark.parametrize('value', ['0', '5', '-1', '2.5', '2.0', 'foo', '', None, True])
+def test_invalid_threshold_fails_closed_preserving_weather(value, live_monitor, monkeypatch):
+    poly, _, _, poll = live_monitor
+    poll(0)
+    assert poll(60)['ERR'] == 0
+    monkeypatch.setattr(en.threading, 'Thread', lambda **kwargs: type(
+        'NoThread', (), {'start': lambda self: None})())
+    assert en.configure(poly, 'ctl', {'gateway_host': 'gateway', 'simulation': 'false',
+                                     'lightning_min_signal': value})
+    wh57 = en._S['nodes']['wh57']
+    assert wh57.getDriver('ERR') == 1 and wh57.getDriver('TIME') == 0
+    assert en._S['lightning_min_signal'] is None
+    assert en.CONFIG_NOTICE_KEY in poly.Notices
+    state = poll(60)
+    assert state['ST'] == 1 and state['ERR'] == 1 and state['TIME'] == 0
+    assert state['RFSS'] == 4 and state['PULSCNT'] == 1
+    assert en._S['nodes']['ws90'].getDriver('ST') == 1
+    assert en._S['nodes']['gw'].getDriver('ST') == 1
+
+
+def test_signal_threshold_change_resets_only_monitoring(live_monitor, monkeypatch):
+    poly, _, _, poll = live_monitor
+    poll(0)
+    state = poll(60)
+    assert state['ERR'] == 0
+    history = en._S['lightning_history']
+    old_ts = history['last_strike_ts']
+    old_count = history['last_strike_count']
+    old_dist = history['last_strike_distance']
+    monkeypatch.setattr(en.threading, 'Thread', lambda **kwargs: type(
+        'NoThread', (), {'start': lambda self: None})())
+    params = {'gateway_host': 'gateway', 'simulation': 'false',
+              'lightning_min_signal': '2'}
+    assert en.configure(poly, 'ctl', params)
+    assert en._S['monitor_window'] is None
+    assert en._S['lightning_history'] is history
+    assert history['last_strike_ts'] == old_ts
+    assert history['last_strike_count'] == old_count
+    assert history['last_strike_distance'] == old_dist
+    wh57 = en._S['nodes']['wh57']
+    assert wh57.getDriver('ERR') == 1 and wh57.getDriver('TIME') == 0
+    assert wh57.getDriver('ST') == 1
+    assert en._S['nodes']['ws90'].getDriver('ST') == 1
+    assert en._S['persist_ok']
+    assert poll(0)['ERR'] == 1
+    assert poll(60)['ERR'] == 0
+    # Saving the same threshold doesn't reset continuity.
+    assert not en.configure(poly, 'ctl', params)
+    assert poll()['ERR'] == 0
+    # Removing the custom setting restores the documented default.
+    params.pop('lightning_min_signal')
+    assert en.configure(poly, 'ctl', params)
+    assert en._S['lightning_min_signal'] == 4
+    assert en._S['monitor_window'] is None
+    assert poll(0)['ERR'] == 1
+    assert poll(60)['ERR'] == 0
